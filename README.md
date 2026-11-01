@@ -4,14 +4,18 @@ A container runtime built step by step from scratch, to learn what Docker actual
 
 ## Setup
 
-Go 1.24 or newer, standard library only. Linux and root are needed from step 2 onward, since namespaces and cgroups are Linux kernel features. Without root, `run` fails to start and the tests skip themselves.
+Go 1.24 or newer, standard library only. The root filesystem is built by `make-rootfs.sh`, which needs `apt` and the Ubuntu package archive (Debian also works). Linux and root are needed from step 2 onward, since namespaces and cgroups are Linux kernel features. Without root, `run` fails to start and the tests skip themselves.
 
 ## Usage
 
 ```bash
 cd projects/tiny-docker
-go run . run <program> [args...]
+./make-rootfs.sh                      # once, builds ./rootfs
+go build -o tiny-docker .
+./tiny-docker run <program> [args...]  # needs root
 ```
+
+`go run` works too, but it prints its own extra "exit status" line and always exits 1 when the program fails. The program name is looked up inside the container, so use `sh` or `ls`, not host paths. `TINY_DOCKER_ROOTFS=/some/dir` points at a different root filesystem.
 
 Run the tests:
 
@@ -25,8 +29,9 @@ go test ./... -v
 1. Run a program as a child process and report how it ended. (done)
 2. Give the child its own hostname with a UTS namespace. (done)
 3. Give it its own process list: a PID namespace and a fresh `/proc`. (done)
+4. Swap its root filesystem with `pivot_root`, so it can't see the host's files. (done)
 
-Later steps are decided as we go. Rough direction: a swapped root filesystem, resource limits, then networking.
+Later steps are decided as we go. Rough direction: resource limits, then networking.
 
 ## Notes
 
@@ -67,3 +72,21 @@ Because the child is PID 1, it keeps that PID when `syscall.Exec` swaps in the p
 PID 1 gets special treatment from the kernel: a signal sent from inside its own namespace is dropped unless the program installed a handler for it. So `kill -9 $$` inside the container does nothing, while the same kill sent from the host works and the manager reports 137. That's also why a container's main process often needs to handle SIGTERM itself or `docker stop` hangs until it gets force-killed. The step 1 test that killed the program from inside had to be rewritten to kill it from outside.
 
 Try it: `tiny-docker run sh -c 'echo $$; ps -o pid,ppid,comm'` shows PID 1 and almost nothing else.
+
+### Step 4: a different `/`
+
+`make-rootfs.sh` builds the new root: an ordinary folder holding one static program, `busybox`, which implements `sh`, `ls`, `ps` and about 270 other commands, with one symlink per command. Alpine Linux is built the same way, and a real image would just be a bigger folder from a downloaded tarball. The first plan was to download Alpine's official tarball, but this sandbox's network policy blocks `dl-cdn.alpinelinux.org`, and Docker Hub rate-limited the pull with a 429. The Ubuntu `busybox-static` package was reachable, so that is the source. Swap in any other folder with `TINY_DOCKER_ROOTFS`.
+
+The child then does five things in order, inside its private mount namespace:
+
+1. Mark all mounts private, as in step 3. `pivot_root` refuses to work while the mount is shared.
+2. Bind-mount the rootfs folder onto itself. `pivot_root` needs the new root to be a mount point, and this is the cheap way to make an ordinary folder into one.
+3. `pivot_root(rootfs, rootfs/.old_root)` makes the folder the new `/` and parks the old root inside it.
+4. Mount a fresh `/proc`, now that `/proc` means the new root's.
+5. Unmount `/.old_root` (lazily, with `MNT_DETACH`) and delete the folder. Until this step the host's whole filesystem is still reachable at `/.old_root`. Afterwards it isn't reachable at all.
+
+`chroot` is the older way to do step 3. It only changes where a path starting with `/` begins, and the old root stays mounted, so a program with enough privilege can climb back out. `pivot_root` plus the unmount removes the old root from the process's mount table entirely, which is why container runtimes use it.
+
+The program is looked up on the container's `PATH` (`/usr/sbin:/usr/bin:/sbin:/bin`), not the host's. The child also has to `Chdir("/")` after the pivot, because its working directory would otherwise still point into the old root.
+
+What it doesn't have yet: `/dev` is an empty folder, so programs that open `/dev/null` fail, and there is no `/etc/passwd`. `/proc/mounts` inside shows `/dev/vda / ext4`, which is the host's disk mounted at the rootfs folder, not a second copy of anything. Try `./tiny-docker run sh -c 'ls /; ls /home'`.

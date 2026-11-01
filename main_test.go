@@ -16,6 +16,9 @@ func build(t *testing.T) string {
 	if os.Geteuid() != 0 {
 		t.Skip("creating namespaces needs root")
 	}
+	if _, err := os.Stat("rootfs/bin/busybox"); err != nil {
+		t.Fatal("no root filesystem: run ./make-rootfs.sh first")
+	}
 	bin := filepath.Join(t.TempDir(), "tiny-docker")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build failed: %v\n%s", err, out)
@@ -159,5 +162,57 @@ func TestProgramCannotKillItselfAsPID1(t *testing.T) {
 	code, out := runBin(t, bin, "run", "sh", "-c", "kill -9 $$; sleep 0.2; echo survived")
 	if code != 0 || !strings.Contains(out, "survived") {
 		t.Errorf("PID 1 should ignore its own kill -9, got code %d output %q", code, out)
+	}
+}
+
+func TestRootFilesystemIsSwapped(t *testing.T) {
+	bin := build(t)
+
+	// The container sees only the folders in rootfs, none of the host's.
+	code, out := runBin(t, bin, "run", "ls", "/")
+	if code != 0 {
+		t.Fatalf("exit code = %d (output: %q)", code, out)
+	}
+	for _, want := range []string{"bin\n", "proc\n", "etc\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("ls / lacks %q: %q", want, out)
+		}
+	}
+	for _, hostOnly := range []string{"home\n", "usr\n", "var\n", "boot\n"} {
+		if strings.Contains(out, hostOnly) {
+			t.Errorf("ls / leaks host folder %q: %q", hostOnly, out)
+		}
+	}
+
+	// Host paths, and the parked old root, are unreachable.
+	for _, path := range []string{"/home", "/usr/local/go", "/.old_root", "/old_root"} {
+		if code, _ := runBin(t, bin, "run", "ls", path); code == 0 {
+			t.Errorf("ls %s worked inside the container", path)
+		}
+	}
+
+	// Nothing from the container's setup leaked into the host.
+	if _, err := os.Stat("/home"); err != nil {
+		t.Errorf("host lost /home: %v", err)
+	}
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(mounts), "tiny-docker/rootfs") {
+		t.Errorf("container mounts leaked into the host:\n%s", mounts)
+	}
+}
+
+func TestMissingRootfsIsReported(t *testing.T) {
+	bin := build(t)
+	cmd := exec.Command(bin, "run", "true")
+	cmd.Env = append(os.Environ(), "TINY_DOCKER_ROOTFS=/nonexistent")
+	out, err := cmd.CombinedOutput()
+	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 127 {
+		t.Errorf("want exit 127, got %v (output %q)", err, out)
+	}
+	if !strings.Contains(string(out), "make-rootfs.sh") {
+		t.Errorf("error should point at make-rootfs.sh: %q", out)
 	}
 }
