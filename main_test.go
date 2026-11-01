@@ -560,3 +560,195 @@ func TestNetworkIsCleanedUp(t *testing.T) {
 		t.Errorf("host changed: veths %d->%d, nat rules %d->%d, ip_forward %q->%q", v0, v1, r0, r1, f0, f1)
 	}
 }
+
+// ---- Step 8: images and layers ----
+
+// imageStore points the store at a fresh temporary folder and imports
+// ./rootfs into it as the image "base".
+func imageStore(t *testing.T, bin string) string {
+	t.Helper()
+	store := t.TempDir()
+	t.Setenv("TINY_DOCKER_STORE", store)
+	if code, out := runBin(t, bin, "import", "base", "rootfs"); code != 0 {
+		t.Fatalf("import failed: %d %s", code, out)
+	}
+	return store
+}
+
+// layersOf reads an image's layer ids, bottom first, from `tiny-docker images`.
+func layersOf(t *testing.T, bin, name string) []string {
+	t.Helper()
+	_, out := runBin(t, bin, "images")
+	var ids []string
+	in := false
+	for _, line := range strings.Split(out, "\n") {
+		switch {
+		case line == name:
+			in = true
+		case in && strings.HasPrefix(line, "  layer "):
+			ids = append(ids, strings.Fields(line)[2])
+		default:
+			in = false
+		}
+	}
+	return ids
+}
+
+func TestImportAndListImages(t *testing.T) {
+	bin := build(t)
+	imageStore(t, bin)
+	ids := layersOf(t, bin, "base")
+	if len(ids) != 1 {
+		t.Fatalf("want 1 layer, got %v", ids)
+	}
+	if code, out := runBin(t, bin, "run", "--image=base", "ls", "/bin/busybox"); code != 0 {
+		t.Errorf("image does not run: %d %s", code, out)
+	}
+}
+
+func TestImageWritesNeverReachTheLayers(t *testing.T) {
+	bin := build(t)
+	store := imageStore(t, bin)
+	base := layerDir(store, layersOf(t, bin, "base")[0])
+	before, _ := exec.Command("find", base).Output()
+
+	code, out := runBin(t, bin, "run", "--image=base", "sh", "-c", "echo hi > /greeting; echo x >> /etc/motd; rm /bin/ls; cat /greeting")
+	if code != 0 || !strings.Contains(out, "hi") {
+		t.Fatalf("write inside the container failed: %d %s", code, out)
+	}
+	// A second container starts from the same layers and sees none of it.
+	code, out = runBin(t, bin, "run", "--image=base", "ls", "/greeting")
+	if code == 0 {
+		t.Errorf("second container saw the first one's file: %s", out)
+	}
+	if after, _ := exec.Command("find", base).Output(); string(after) != string(before) {
+		t.Errorf("the base layer changed:\nbefore %s\nafter %s", before, after)
+	}
+}
+
+func TestBuildAddsALayerOnTop(t *testing.T) {
+	bin := build(t)
+	store := imageStore(t, bin)
+	baseIDs := layersOf(t, bin, "base")
+
+	if code, out := runBin(t, bin, "build", "--from=base", "--tag=app", "sh", "-c", "echo built > /hello"); code != 0 {
+		t.Fatalf("build failed: %d %s", code, out)
+	}
+	appIDs := layersOf(t, bin, "app")
+	if len(appIDs) != 2 || appIDs[0] != baseIDs[0] {
+		t.Fatalf("want base's layer plus one new one, got base %v app %v", baseIDs, appIDs)
+	}
+	// The new layer holds only what the build wrote.
+	entries, _ := os.ReadDir(layerDir(store, appIDs[1]))
+	if len(entries) != 1 || entries[0].Name() != "hello" {
+		t.Errorf("new layer should contain only /hello, has %v", entries)
+	}
+	if code, out := runBin(t, bin, "run", "--image=app", "cat", "/hello"); code != 0 || !strings.Contains(out, "built") {
+		t.Errorf("app does not have the file: %d %s", code, out)
+	}
+	if code, _ := runBin(t, bin, "run", "--image=base", "cat", "/hello"); code == 0 {
+		t.Error("base gained the file")
+	}
+
+	// And it stacks: a build on top of a build.
+	if code, out := runBin(t, bin, "build", "--from=app", "--tag=app2", "sh", "-c", "echo more > /second"); code != 0 {
+		t.Fatalf("second build failed: %d %s", code, out)
+	}
+	if n := len(layersOf(t, bin, "app2")); n != 3 {
+		t.Errorf("want 3 layers, got %d", n)
+	}
+	if code, out := runBin(t, bin, "run", "--image=app2", "cat", "/hello", "/second"); code != 0 || !strings.Contains(out, "built") || !strings.Contains(out, "more") {
+		t.Errorf("app2 should see both files: %d %s", code, out)
+	}
+}
+
+func TestBuildDeletionIsAWhiteoutNotARealDelete(t *testing.T) {
+	bin := build(t)
+	store := imageStore(t, bin)
+	if code, out := runBin(t, bin, "build", "--from=base", "--tag=slim", "rm", "/bin/hostname"); code != 0 {
+		t.Fatalf("build failed: %d %s", code, out)
+	}
+	if code, _ := runBin(t, bin, "run", "--image=slim", "ls", "/bin/hostname"); code == 0 {
+		t.Error("deleted file is still visible in the new image")
+	}
+	if code, _ := runBin(t, bin, "run", "--image=base", "ls", "/bin/hostname"); code != 0 {
+		t.Error("deleting in a build removed the file from the base image")
+	}
+	// The marker is a character device with number 0,0. That is how overlayfs
+	// says "hide the file underneath".
+	ids := layersOf(t, bin, "slim")
+	st, err := os.Lstat(filepath.Join(layerDir(store, ids[1]), "bin", "hostname"))
+	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
+		t.Errorf("expected a whiteout marker, got %v (%v)", st, err)
+	}
+}
+
+func TestFailedBuildSavesNothing(t *testing.T) {
+	bin := build(t)
+	store := imageStore(t, bin)
+	code, _ := runBin(t, bin, "build", "--from=base", "--tag=bad", "sh", "-c", "echo x > /x; exit 3")
+	if code != 3 {
+		t.Errorf("want the build's own status 3, got %d", code)
+	}
+	if ids := layersOf(t, bin, "bad"); len(ids) != 0 {
+		t.Errorf("failed build was saved: %v", ids)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(store, "layers")); len(entries) != 1 {
+		t.Errorf("failed build left a layer behind: %v", entries)
+	}
+}
+
+func TestImageOptionsAreChecked(t *testing.T) {
+	bin := build(t)
+	imageStore(t, bin)
+	for name, args := range map[string][]string{
+		"unknown image":       {"run", "--image=nope", "true"},
+		"path in image name":  {"run", "--image=../base", "true"},
+		"build without tag":   {"build", "--from=base", "true"},
+		"build without from":  {"build", "--tag=x", "true"},
+		"build with --image":  {"build", "--image=base", "--tag=x", "true"},
+		"run with --tag":      {"run", "--tag=x", "true"},
+		"bad tag":             {"build", "--from=base", "--tag=A/B", "true"},
+		"import a non-folder": {"import", "x", "/nonexistent"},
+	} {
+		if code, out := runBin(t, bin, args...); code == 0 {
+			t.Errorf("%s: accepted: %s", name, out)
+		}
+	}
+}
+
+func TestImageRunsLeaveNothingBehind(t *testing.T) {
+	bin := build(t)
+	store := imageStore(t, bin)
+	runBin(t, bin, "run", "--image=base", "true")
+	runBin(t, bin, "build", "--from=base", "--tag=a", "true")
+	runBin(t, bin, "build", "--from=base", "--tag=b", "sh", "-c", "exit 1")
+	// Killed from outside, too.
+	mgr := exec.Command(bin, "run", "--image=base", "sleep", "30")
+	if err := mgr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	killContainer(t, mgr)
+
+	if entries, _ := os.ReadDir(filepath.Join(store, "containers")); len(entries) != 0 {
+		t.Errorf("container folders left behind: %v", entries)
+	}
+	mounts, _ := os.ReadFile("/proc/mounts")
+	if strings.Contains(string(mounts), store) {
+		t.Errorf("an overlay mount leaked onto the host:\n%s", mounts)
+	}
+}
+
+func TestNATBuildDoesNotKeepResolvConf(t *testing.T) {
+	needTools(t, "ip", "iptables")
+	bin := build(t)
+	store := imageStore(t, bin)
+	if code, out := runBin(t, bin, "build", "--from=base", "--tag=net", "--net=nat", "sh", "-c", "echo ok > /marker"); code != 0 {
+		t.Fatalf("build failed: %d %s", code, out)
+	}
+	ids := layersOf(t, bin, "net")
+	if _, err := os.Stat(filepath.Join(layerDir(store, ids[1]), "etc", "resolv.conf")); err == nil {
+		t.Error("the run's resolv.conf was baked into the layer")
+	}
+}

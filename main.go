@@ -6,6 +6,7 @@
 // Step 5: cap its memory and process count (cgroups).
 // Step 6: give it its own network stack and a virtual cable to the host.
 // Step 7: let it reach beyond the host (forwarding, NAT, DNS settings).
+// Step 8: images made of layers (overlayfs), and `build` to make a new layer.
 package main
 
 import (
@@ -44,13 +45,21 @@ func rootfsDir() (string, error) {
 	return abs, nil
 }
 
-const usage = "usage: tiny-docker run [--memory=64m] [--pids=20] [--net=none|link|nat] <program> [args...]"
+const usage = `usage:
+  tiny-docker run [--image=NAME] [--memory=64m] [--pids=20] [--net=none|link|nat] <program> [args...]
+  tiny-docker import <name> <folder>      make a one-layer image from a folder
+  tiny-docker build --from=NAME --tag=NAME [run options] <program> [args...]
+  tiny-docker images                      list images and their layers`
 
 func main() {
-	if len(os.Args) >= 3 {
-		switch os.Args[1] {
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
 		case "run":
-			o, rest, err := parseFlags(os.Args[2:])
+			o, rest, err := parseFlags(args[1:])
+			if err == nil && (o.from != "" || o.tag != "") {
+				err = errors.New("--from and --tag belong to build")
+			}
 			if err != nil || len(rest) == 0 {
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
@@ -58,21 +67,83 @@ func main() {
 				break
 			}
 			os.Exit(run(o, rest[0], rest[1:]))
+		case "build":
+			os.Exit(buildCmd(args[1:]))
+		case "import":
+			if len(args) != 3 {
+				break
+			}
+			if err := importImage(args[1], args[2]); err != nil {
+				fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+				os.Exit(1)
+			}
+			os.Exit(0)
+		case "images":
+			if len(args) != 1 {
+				break
+			}
+			if err := listImages(os.Stdout); err != nil {
+				fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+				os.Exit(1)
+			}
+			os.Exit(0)
 		case "child":
 			// Internal: tiny-docker re-runs itself with this word, inside the
 			// new namespaces: child <program> [args...], with its settings
 			// arriving as JSON on file descriptor 3. Never returns on success.
-			child(os.Args[2], os.Args[3:])
+			if len(args) >= 2 {
+				child(args[1], args[2:])
+			}
 		}
 	}
 	fmt.Fprintln(os.Stderr, usage)
 	os.Exit(2)
 }
 
+// buildCmd runs a program in a container on the --from image, and if it
+// succeeds, keeps everything it wrote as a new layer on top, tagged --tag.
+// This is what a RUN line in a Dockerfile does.
+func buildCmd(args []string) int {
+	o, rest, err := parseFlags(args)
+	if err == nil && o.image != "" {
+		err = errors.New("build takes --from, not --image")
+	}
+	if err == nil {
+		err = checkImageName(o.tag)
+	}
+	if err != nil || o.from == "" || len(rest) == 0 {
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+		}
+		fmt.Fprintln(os.Stderr, usage)
+		return 2
+	}
+	store, err := storeDir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+		return 127
+	}
+	base, err := loadImage(store, o.from)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+		return 127
+	}
+	o.image = o.from
+	o.afterRun = func(upper string) error { return commitLayer(store, base, o.tag, upper, o.net) }
+	status := run(o, rest[0], rest[1:])
+	if status != 0 {
+		fmt.Fprintf(os.Stderr, "tiny-docker: build failed (status %d), nothing was saved\n", status)
+	}
+	return status
+}
+
 // options are everything the command line can ask for.
 type options struct {
 	limits
-	net string
+	net       string
+	image     string                   // run: the image to start from (empty: plain ./rootfs)
+	from, tag string                   // build: the image to start from, and the name for the result
+	afterRun  func(upper string) error // build: called after a successful run
 }
 
 // parseFlags reads the options that come before the program name and returns
@@ -94,6 +165,12 @@ func parseFlags(args []string) (options, []string, error) {
 				return o, nil, fmt.Errorf("bad --pids %q (use a positive number)", value)
 			}
 			o.pids = n
+		case "image":
+			o.image = value
+		case "from":
+			o.from = value
+		case "tag":
+			o.tag = value
 		case "net":
 			if value != netNone && value != netLink && value != netNAT {
 				return o, nil, fmt.Errorf("bad --net %q (use none, link or nat)", value)
@@ -110,9 +187,10 @@ func parseFlags(args []string) (options, []string, error) {
 // childConfig is what the manager tells the child once the host side is
 // ready. It travels over a pipe, which also makes the child wait.
 type childConfig struct {
-	Rootfs string
-	Cgroup string
-	Net    netPlan
+	Rootfs  string
+	Cgroup  string
+	Net     netPlan
+	Overlay *overlayPlan // set when running an image; Rootfs is then its merged folder
 }
 
 // run is the manager. It starts a copy of tiny-docker itself ("child") in a
@@ -124,8 +202,26 @@ func run(o options, program string, args []string) int {
 		fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
 		return 127
 	}
-	rootfs, err := rootfsDir()
-	if err != nil {
+	var rootfs string
+	var overlay *overlayPlan
+	var err error
+	if o.image != "" {
+		// An image: stack its layers under a fresh writable folder.
+		store, err := storeDir()
+		if err != nil {
+			return fail(err)
+		}
+		img, err := loadImage(store, o.image)
+		if err != nil {
+			return fail(err)
+		}
+		plan, cleanup, err := prepareOverlay(store, img, os.Getpid())
+		if err != nil {
+			return fail(err)
+		}
+		defer cleanup()
+		overlay, rootfs = &plan, plan.Merged
+	} else if rootfs, err = rootfsDir(); err != nil {
 		return fail(err)
 	}
 	// One cgroup per container, named after this manager's process ID.
@@ -179,7 +275,7 @@ func run(o options, program string, args []string) int {
 	hn, plan, err := setupHostNet(o.net, os.Getpid(), cmd.Process.Pid)
 	defer hn.teardown()
 	if err == nil {
-		err = json.NewEncoder(pipeW).Encode(childConfig{Rootfs: rootfs, Cgroup: cg, Net: plan})
+		err = json.NewEncoder(pipeW).Encode(childConfig{Rootfs: rootfs, Cgroup: cg, Net: plan, Overlay: overlay})
 	}
 	pipeW.Close()
 	if err != nil {
@@ -212,6 +308,11 @@ func run(o options, program string, args []string) int {
 		return 127
 	}
 	fmt.Fprintf(os.Stderr, "tiny-docker: exit status %d\n", status)
+	if status == 0 && o.afterRun != nil {
+		if err := o.afterRun(overlay.Upper); err != nil {
+			return fail(err)
+		}
+	}
 	return status
 }
 
@@ -250,6 +351,14 @@ func child(program string, args []string) {
 	// the host too, and pivot_root refuses to work on a shared mount.
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		die("cannot make mounts private", err)
+	}
+
+	// For an image, build the stacked view first. It is mounted here, inside
+	// this namespace, so it never shows on the host and vanishes with us.
+	if cfg.Overlay != nil {
+		if err := mountOverlay(*cfg.Overlay); err != nil {
+			die("cannot mount image layers", err)
+		}
 	}
 
 	// pivot_root needs the new root to be a mount point, and a bind mount of

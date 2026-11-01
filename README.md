@@ -13,9 +13,15 @@ cd projects/tiny-docker
 ./make-rootfs.sh                      # once, builds ./rootfs
 go build -o tiny-docker .
 ./tiny-docker run [--memory=64m] [--pids=20] [--net=none|link|nat] <program> [args...]  # needs root
+
+# images (step 8)
+./tiny-docker import base ./rootfs                         # folder -> one-layer image
+./tiny-docker build --from=base --tag=app sh -c 'echo hi > /hello'   # run a command, keep its changes as a new layer
+./tiny-docker run --image=app cat /hello
+./tiny-docker images                                       # names, layer ids, sizes
 ```
 
-`go run` works too, but it prints its own extra "exit status" line and always exits 1 when the program fails. The program name is looked up inside the container, so use `sh` or `ls`, not host paths. `TINY_DOCKER_ROOTFS=/some/dir` points at a different root filesystem.
+`go run` works too, but it prints its own extra "exit status" line and always exits 1 when the program fails. The program name is looked up inside the container, so use `sh` or `ls`, not host paths. `TINY_DOCKER_ROOTFS=/some/dir` points at a different root filesystem. Without `--image`, the container runs on that plain folder and writes to it directly. `TINY_DOCKER_STORE=/some/dir` moves the image store (default `./store`, git-ignored).
 
 Run the tests:
 
@@ -33,8 +39,9 @@ go test ./... -v
 5. Cap its memory and process count with cgroups. (done)
 6. Give it its own network stack and a virtual cable to the host. (done)
 7. Let it reach beyond the host: forwarding, NAT, resolver settings. (done)
+8. Images made of layers with overlayfs, and `build` to make a new layer. (done)
 
-Later steps are decided as we go. Nothing planned. Candidates: cgroup v2, a table of subnets in use, port forwarding, a real image format with layers.
+Later steps are decided as we go. Nothing planned. Candidates: port forwarding, cgroup v2, sweeping stale interfaces and rules on startup, layers as tarballs with content hashes, a registry pull.
 
 ## Notes
 
@@ -138,3 +145,20 @@ DNS works: `nslookup github.com` inside a `--net=nat` container returns a real a
 The manager owns the cleanup, so it must not die before the container does. Found the hard way: piping a run into `head` closed the output early, SIGPIPE killed the manager, and a MASQUERADE rule plus `ip_forward=1` were left on the host. Now SIGINT, SIGTERM and SIGHUP stop the container (SIGKILL on it, so exit 137) and the normal cleanup runs, and SIGPIPE is ignored. `kill -9` on the manager itself can't be caught and still leaks; a real runtime would sweep stale `tdh*` interfaces and rules on startup, which this doesn't.
 
 Try it: `./tiny-docker run --net=link sh -c 'ip addr; ip route'`, and from another terminal ping the container's `10.77.N.2`.
+
+### Step 8: images and layers
+
+Until now the container's `/` was one folder, and anything it wrote landed in that folder for good. Docker's answer is the image: a stack of layers, each a folder of files, shared and never modified. A container gets all of them read-only plus one empty writable folder on top. The kernel feature that merges them is **overlayfs**: `mount -t overlay -o lowerdir=top:...:bottom,upperdir=U,workdir=W`. Reading looks down the stack. Writing to a file that lives in a lower layer first copies it up into `U`. Deleting leaves a **whiteout**, a character device numbered 0,0 in `U` with the deleted file's name, which tells overlayfs to hide whatever is underneath. The lower layers are never touched, so a hundred containers from one image share one copy on disk, and starting one is a mount, not a copy.
+
+An image here is `store/images/<name>.json`, a list of layer ids bottom first. Layers are plain folders in `store/layers/<id>/`. Each container gets `store/containers/<manager pid>/{upper,work,merged}`, deleted when it exits. The mount happens in the child, inside its own mount namespace, right after mounts are made private and before `pivot_root`, with `merged` as the new root. It never shows on the host and disappears with the child, so there is nothing to unmount.
+
+`import` copies a folder in as a one-layer image. `build --from=A --tag=B <program>` is a Dockerfile `RUN` line: run the program in a container on image A, and if it exits 0, rename that container's `upper` folder into `store/layers/` as a new layer and write image B as A's layers plus it. A rename, not a copy, so the whiteouts survive and it costs nothing. If the program fails, nothing is saved. Builds stack: `--from` can be an image that a build made. Two images that share a base share the layer id, which `images` shows.
+
+Things learned while doing it:
+
+- The first test of deletion looked wrong. After `rm /bin/hostname` in a build, `sh -c hostname` still worked in the new image, because busybox's shell runs applets itself without looking in `/bin`. `ls /bin/hostname` shows the truth (gone in the new image, present in the base).
+- In nat mode the child writes `/etc/resolv.conf`, and that write lands in the top folder, so `build --net=nat` would bake the build machine's DNS settings into the layer. `commitLayer` removes the file if it still has exactly the content tiny-docker wrote. Real Docker avoids this by bind-mounting the file from outside the image.
+- `/dev` and `/proc` are mounted over the merged root, so they never reach the top folder, but `pivot_root` makes (and removes) `.old_root` in it. Since no lower layer has that name, removing it leaves nothing behind, not even a whiteout.
+- overlayfs takes its options as one comma-separated string and separates layers with colons, so the store path can't contain either. Many layers would also hit the mount-option size limit (one page), so this suits a handful, not hundreds.
+
+Not like Docker: layers are folders, not compressed tarballs with content hashes, so there is no way to push, pull or verify them. Ids are random. Nothing garbage-collects layers no image uses. Nothing records the command that made a layer, or environment variables and a default command (`ENV`, `CMD`). A manager killed with `kill -9` leaves its `containers/<pid>` folder behind. The store has to sit on a filesystem overlayfs accepts as an upper layer; only ext4 was tried here.

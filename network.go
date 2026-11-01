@@ -174,11 +174,16 @@ func configureContainerNet(plan netPlan) error {
 		}
 	}
 	if plan.Mode == netNAT {
-		var conf strings.Builder
-		for _, ns := range plan.DNS {
-			conf.WriteString("nameserver " + ns + "\n")
-		}
-		return os.WriteFile("/etc/resolv.conf", []byte(conf.String()), 0o644)
+		return os.WriteFile("/etc/resolv.conf", []byte(resolvConf(plan.DNS)), 0o644)
 	}
 	return nil
+}
+
+// resolvConf is the text of the container's /etc/resolv.conf.
+func resolvConf(nameservers []string) string {
+	var conf strings.Builder
+	for _, ns := range nameservers {
+		conf.WriteString("nameserver " + ns + "\n")
+	}
+	return conf.String()
 }
