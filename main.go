@@ -1,5 +1,6 @@
 // tiny-docker: a container runtime built step by step from scratch.
 // Step 1: run a program as a child process and report how it ended.
+// Step 2: give that child its own hostname (a UTS namespace).
 package main
 
 import (
@@ -10,22 +11,34 @@ import (
 	"syscall"
 )
 
+const containerHostname = "container"
+
 func main() {
-	if len(os.Args) < 3 || os.Args[1] != "run" {
-		fmt.Fprintln(os.Stderr, "usage: tiny-docker run <program> [args...]")
-		os.Exit(2)
+	if len(os.Args) >= 3 {
+		switch os.Args[1] {
+		case "run":
+			os.Exit(run(os.Args[2], os.Args[3:]))
+		case "child":
+			// Internal: tiny-docker re-runs itself with this word, inside the
+			// new namespace. Never returns on success.
+			child(os.Args[2], os.Args[3:])
+		}
 	}
-	os.Exit(run(os.Args[2], os.Args[3:]))
+	fmt.Fprintln(os.Stderr, "usage: tiny-docker run <program> [args...]")
+	os.Exit(2)
 }
 
-// run starts the program, waits for it, prints the status and returns it.
+// run is the manager. It starts a copy of tiny-docker itself ("child") in a
+// new UTS namespace, waits for it, prints the status and returns it.
 // Status follows the shell convention: the exit code, 128+N if killed by
 // signal N, and 127 if the program could not be started at all.
 func run(program string, args []string) int {
-	cmd := exec.Command(program, args...)
+	cmd := exec.Command("/proc/self/exe", append([]string{"child", program}, args...)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	// CLONE_NEWUTS: the new process gets its own copy of the hostname.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWUTS}
 
 	err := cmd.Run()
 
@@ -43,9 +56,25 @@ func run(program string, args []string) int {
 			status = ws.ExitStatus()
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "tiny-docker: cannot start %q: %v\n", program, err)
+		// Most likely the namespace could not be created (not root).
+		fmt.Fprintf(os.Stderr, "tiny-docker: cannot start container: %v\n", err)
 		return 127
 	}
 	fmt.Fprintf(os.Stderr, "tiny-docker: exit status %d\n", status)
 	return status
+}
+
+// child runs inside the new namespace. It sets the container's hostname, then
+// replaces itself with the requested program.
+func child(program string, args []string) {
+	if err := syscall.Sethostname([]byte(containerHostname)); err != nil {
+		fmt.Fprintf(os.Stderr, "tiny-docker: cannot set hostname: %v\n", err)
+		os.Exit(127)
+	}
+	path, err := exec.LookPath(program)
+	if err == nil {
+		err = syscall.Exec(path, append([]string{program}, args...), os.Environ())
+	}
+	fmt.Fprintf(os.Stderr, "tiny-docker: cannot start %q: %v\n", program, err)
+	os.Exit(127)
 }

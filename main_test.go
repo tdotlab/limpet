@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,9 @@ import (
 // build compiles the program once per test and returns the binary path.
 func build(t *testing.T) string {
 	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("creating namespaces needs root")
+	}
 	bin := filepath.Join(t.TempDir(), "tiny-docker")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build failed: %v\n%s", err, out)
@@ -57,5 +61,30 @@ func TestRun(t *testing.T) {
 				t.Errorf("output %q does not contain %q", out, c.wantOut)
 			}
 		})
+	}
+}
+
+func TestHostnameIsPrivate(t *testing.T) {
+	bin := build(t)
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	code, out := runBin(t, bin, "run", "hostname")
+	if code != 0 {
+		t.Fatalf("exit code = %d (output: %q)", code, out)
+	}
+	if !strings.Contains(out, containerHostname+"\n") {
+		t.Errorf("hostname inside = %q, want %q", out, containerHostname)
+	}
+
+	// The host's own name must be untouched afterwards.
+	after, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != host {
+		t.Errorf("host hostname changed from %q to %q", host, after)
 	}
 }
