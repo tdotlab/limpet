@@ -24,8 +24,9 @@ go test ./... -v
 
 1. Run a program as a child process and report how it ended. (done)
 2. Give the child its own hostname with a UTS namespace. (done)
+3. Give it its own process list: a PID namespace and a fresh `/proc`. (done)
 
-Later steps are decided as we go. Rough direction: a private PID view, a swapped root filesystem, resource limits, then networking.
+Later steps are decided as we go. Rough direction: a swapped root filesystem, resource limits, then networking.
 
 ## Notes
 
@@ -50,3 +51,19 @@ Because of the swap, the program is the same process the manager started, so the
 Check it by hand: `hostname` on the host, then `tiny-docker run sh -c 'hostname; hostname boom; hostname'`. The program sees `container`, can rename itself to `boom`, and the host's name never changes. The test does the first half of that.
 
 The hostname is fixed at `container` for now.
+
+### Step 3: a private process list
+
+Three things change, and each one is needed.
+
+`CLONE_NEWPID` gives the child its own numbering. The first process in a PID namespace is PID 1, so the program sees `$$` as 1. The host still sees it under its normal, larger number. Processes outside the namespace are invisible from inside.
+
+The catch is that `ps` doesn't ask the kernel for the process list. It reads the directory `/proc`, which the kernel fills in for whichever PID namespace mounted it. The child inherits the host's `/proc`, so `ps` would still list every host process, with numbers that don't match. The fix is to mount a new `/proc` inside the namespace, which needs its own mount table: `CLONE_NEWNS`.
+
+Even then, mounts are "shared" by default, and a mount in a new mount namespace would spread back to the host and replace its `/proc`. So the child first marks every mount private (`MS_PRIVATE|MS_REC` on `/`), then mounts `/proc`. Skipping that line is the classic way to break the host. The test `TestHostProcIsUntouched` checks that it didn't happen.
+
+Because the child is PID 1, it keeps that PID when `syscall.Exec` swaps in the program, so the program is the namespace's PID 1.
+
+PID 1 gets special treatment from the kernel: a signal sent from inside its own namespace is dropped unless the program installed a handler for it. So `kill -9 $$` inside the container does nothing, while the same kill sent from the host works and the manager reports 137. That's also why a container's main process often needs to handle SIGTERM itself or `docker stop` hangs until it gets force-killed. The step 1 test that killed the program from inside had to be rewritten to kill it from outside.
+
+Try it: `tiny-docker run sh -c 'echo $$; ps -o pid,ppid,comm'` shows PID 1 and almost nothing else.

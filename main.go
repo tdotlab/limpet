@@ -1,6 +1,7 @@
 // tiny-docker: a container runtime built step by step from scratch.
 // Step 1: run a program as a child process and report how it ended.
 // Step 2: give that child its own hostname (a UTS namespace).
+// Step 3: give it its own process list (PID + mount namespaces, fresh /proc).
 package main
 
 import (
@@ -37,8 +38,12 @@ func run(program string, args []string) int {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	// CLONE_NEWUTS: the new process gets its own copy of the hostname.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWUTS}
+	// NEWUTS: its own hostname. NEWPID: its own process numbering, so the
+	// child is PID 1 and sees no one else. NEWNS: its own mount table, so the
+	// /proc remount below cannot touch the host's.
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
+	}
 
 	err := cmd.Run()
 
@@ -64,11 +69,25 @@ func run(program string, args []string) int {
 	return status
 }
 
-// child runs inside the new namespace. It sets the container's hostname, then
-// replaces itself with the requested program.
+// child runs inside the new namespaces. It sets the hostname, mounts a fresh
+// /proc, then replaces itself with the requested program.
 func child(program string, args []string) {
 	if err := syscall.Sethostname([]byte(containerHostname)); err != nil {
 		fmt.Fprintf(os.Stderr, "tiny-docker: cannot set hostname: %v\n", err)
+		os.Exit(127)
+	}
+	// Mount changes spread to the host by default ("shared" propagation).
+	// Make every mount private first, or the /proc mount below would replace
+	// the host's /proc too.
+	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+		fmt.Fprintf(os.Stderr, "tiny-docker: cannot make mounts private: %v\n", err)
+		os.Exit(127)
+	}
+	// /proc is a view the kernel builds for whichever PID namespace mounted
+	// it. The inherited one still lists the host's processes, so mount a new
+	// one. Tools like ps read /proc, not the kernel directly.
+	if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
+		fmt.Fprintf(os.Stderr, "tiny-docker: cannot mount /proc: %v\n", err)
 		os.Exit(127)
 	}
 	path, err := exec.LookPath(program)

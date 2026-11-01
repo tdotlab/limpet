@@ -4,8 +4,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // build compiles the program once per test and returns the binary path.
@@ -47,7 +49,6 @@ func TestRun(t *testing.T) {
 		{"failure", []string{"run", "false"}, 1, "exit status 1"},
 		{"specific code", []string{"run", "sh", "-c", "exit 3"}, 3, "exit status 3"},
 		{"child output passes through", []string{"run", "echo", "hi"}, 0, "hi\n"},
-		{"killed by signal", []string{"run", "sh", "-c", "kill -9 $$"}, 137, "killed by signal 9"},
 		{"unknown program", []string{"run", "no-such-program-xyz"}, 127, "cannot start"},
 		{"usage", []string{}, 2, "usage:"},
 	}
@@ -86,5 +87,77 @@ func TestHostnameIsPrivate(t *testing.T) {
 	}
 	if after != host {
 		t.Errorf("host hostname changed from %q to %q", host, after)
+	}
+}
+
+func TestProgramIsPID1AndSeesOnlyItself(t *testing.T) {
+	bin := build(t)
+
+	code, out := runBin(t, bin, "run", "sh", "-c", "echo pid=$$")
+	if code != 0 || !strings.Contains(out, "pid=1\n") {
+		t.Errorf("want pid=1, got code %d output %q", code, out)
+	}
+
+	// Count numeric entries in the container's /proc.
+	code, out = runBin(t, bin, "run", "sh", "-c", "ls /proc | grep -c '^[0-9][0-9]*$'")
+	if code != 0 {
+		t.Fatalf("exit code = %d (output: %q)", code, out)
+	}
+	// sh, ls and grep at most; the host has dozens.
+	n, _ := strconv.Atoi(strings.SplitN(out, "\n", 2)[0])
+	if n < 1 || n > 5 {
+		t.Errorf("container sees %d processes, want a handful (output: %q)", n, out)
+	}
+}
+
+func TestHostProcIsUntouched(t *testing.T) {
+	bin := build(t)
+	runBin(t, bin, "run", "true")
+	// If the container's /proc mount had leaked, the host's /proc would now
+	// show the container's view, which does not contain this test process.
+	if _, err := os.Stat("/proc/" + strconv.Itoa(os.Getpid())); err != nil {
+		t.Errorf("host /proc lost this process: %v", err)
+	}
+}
+
+// A process cannot kill PID 1 of its own namespace with a signal it has no
+// handler for, so the container's program can't kill itself with kill -9.
+// The host can, and the manager then reports 137.
+func TestKilledFromOutsideReportsSignal(t *testing.T) {
+	bin := build(t)
+	mgr := exec.Command(bin, "run", "sleep", "30")
+	var out strings.Builder
+	mgr.Stderr = &out
+	if err := mgr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Find the container process: the manager's only child.
+	var ctr string
+	for i := 0; i < 50 && ctr == ""; i++ {
+		time.Sleep(100 * time.Millisecond)
+		b, _ := exec.Command("ps", "-o", "pid=", "--ppid", strconv.Itoa(mgr.Process.Pid)).Output()
+		ctr = strings.TrimSpace(string(b))
+	}
+	if ctr == "" {
+		t.Fatal("never found the container process")
+	}
+	if err := exec.Command("kill", "-9", ctr).Run(); err != nil {
+		t.Fatal(err)
+	}
+	err := mgr.Wait()
+	ee, ok := err.(*exec.ExitError)
+	if !ok || ee.ExitCode() != 137 {
+		t.Errorf("manager exit = %v, want 137 (stderr: %q)", err, out.String())
+	}
+	if !strings.Contains(out.String(), "killed by signal 9") {
+		t.Errorf("stderr %q lacks the signal report", out.String())
+	}
+}
+
+func TestProgramCannotKillItselfAsPID1(t *testing.T) {
+	bin := build(t)
+	code, out := runBin(t, bin, "run", "sh", "-c", "kill -9 $$; sleep 0.2; echo survived")
+	if code != 0 || !strings.Contains(out, "survived") {
+		t.Errorf("PID 1 should ignore its own kill -9, got code %d output %q", code, out)
 	}
 }
