@@ -4,7 +4,7 @@ A container runtime built step by step from scratch, to learn what Docker actual
 
 ## Setup
 
-Go 1.24 or newer, standard library only. Step 5 needs cgroup v1 (separate `memory` and `pids` folders under `/sys/fs/cgroup`), which is what this sandbox has. A machine on cgroup v2 would need different file names and is not handled. The root filesystem is built by `make-rootfs.sh`, which needs `apt` and the Ubuntu package archive (Debian also works). Linux and root are needed from step 2 onward, since namespaces and cgroups are Linux kernel features. Without root, `run` fails to start and the tests skip themselves.
+Go 1.24 or newer, standard library only. Steps 6 and 7 (`--net=link` and `--net=nat`) need `ip` and, for nat, `iptables` on the host: `apt-get install iproute2 iptables`. Inside the container the root filesystem's own busybox does the work. Step 5 needs cgroup v1 (separate `memory` and `pids` folders under `/sys/fs/cgroup`), which is what this sandbox has. A machine on cgroup v2 would need different file names and is not handled. The root filesystem is built by `make-rootfs.sh`, which needs `apt` and the Ubuntu package archive (Debian also works). Linux and root are needed from step 2 onward, since namespaces and cgroups are Linux kernel features. Without root, `run` fails to start and the tests skip themselves.
 
 ## Usage
 
@@ -12,7 +12,7 @@ Go 1.24 or newer, standard library only. Step 5 needs cgroup v1 (separate `memor
 cd projects/tiny-docker
 ./make-rootfs.sh                      # once, builds ./rootfs
 go build -o tiny-docker .
-./tiny-docker run [--memory=64m] [--pids=20] <program> [args...]  # needs root
+./tiny-docker run [--memory=64m] [--pids=20] [--net=none|link|nat] <program> [args...]  # needs root
 ```
 
 `go run` works too, but it prints its own extra "exit status" line and always exits 1 when the program fails. The program name is looked up inside the container, so use `sh` or `ls`, not host paths. `TINY_DOCKER_ROOTFS=/some/dir` points at a different root filesystem.
@@ -31,8 +31,10 @@ go test ./... -v
 3. Give it its own process list: a PID namespace and a fresh `/proc`. (done)
 4. Swap its root filesystem with `pivot_root`, so it can't see the host's files. (done)
 5. Cap its memory and process count with cgroups. (done)
+6. Give it its own network stack and a virtual cable to the host. (done)
+7. Let it reach beyond the host: forwarding, NAT, resolver settings. (done)
 
-Later steps are decided as we go. Rough direction: networking.
+Later steps are decided as we go. Nothing planned. Candidates: cgroup v2, a table of subnets in use, port forwarding, a real image format with layers.
 
 ## Notes
 
@@ -104,3 +106,33 @@ The manager creates the cgroup and sets the limits before starting the child. Th
 The first fork-bomb attempt proved nothing. Every forked job failed because the shell opens `/dev/null` for background jobs, and `/dev` was empty, so the failure was real but for the wrong reason. This step therefore adds the missing piece: a tmpfs mounted on `/dev` with `null`, `zero`, `random` and `urandom` made by `mknod`. Each is a pair of numbers (major, minor) that tells the kernel which driver the file talks to. The fork-bomb test now has a control: the same loop with a roomy limit must succeed, so the failing run is known to fail because of the cap and nothing else. The memory test works the same way.
 
 Try it: `./tiny-docker run --pids=20 sh -c 'while true; do sleep 30 & done'` and watch it stop at 20, or `./tiny-docker run --memory=32m sh -c 'x=aaaaaaaa; while true; do x="$x$x"; done'`.
+
+### Step 6: a network of its own
+
+`CLONE_NEWNET` gives the child a network namespace: its own interfaces, addresses, routes, firewall and port numbers. A fresh one contains only a loopback interface, and it is switched off. That is `--net=none`, the default and the safest mode: the container can talk to itself and nothing else. The host's `eth0` isn't visible, and a port opened inside is not a port on the host.
+
+To connect it, the host builds a veth pair, a virtual cable where whatever goes into one end comes out the other. One end stays on the host as `tdh<pid>` with address `10.77.N.1`. The other is created already inside the container's namespace as `eth0` (`ip link add ... peer name eth0 netns <pid>`) with address `10.77.N.2`. Creating the far end directly in the namespace avoids a name clash with the host's own `eth0`. With `--net=link` that is all there is: host and container can ping each other and nothing else, because the container has no route to anywhere beyond the subnet.
+
+Two things needed new machinery.
+
+The cable can only be built once the child exists, because the child's namespace is what one end moves into. But the child must not run the user's program until the cable is there. So the manager starts the child, which immediately blocks reading file descriptor 3, an inherited pipe. The manager builds the host side, then writes a small JSON message down the pipe: the root filesystem, the cgroup name and the network plan. That message is also what unblocks the child. If the manager gives up, it closes the pipe empty and the child exits at once. This replaced the earlier scheme of passing settings as command-line arguments.
+
+The child then configures its own end after the root swap, with the container's busybox `ip`. The host's `ip` isn't available there, and the child needn't depend on it. Busybox's `ip` can't create a veth, but it can raise `lo` and address and route an existing one, which is all this needs.
+
+Subnets come from the manager's process ID (`10.77.<pid mod 250 + 1>.0/24`). Two containers running at once collide if their IDs are 250 apart. A real runtime keeps a table of subnets in use.
+
+### Step 7: reaching beyond the host
+
+With only a link, the container's packets have no route out. `--net=nat` adds a default route through the host end and turns the host into a small router, which takes two things.
+
+The kernel only forwards packets between interfaces when `net.ipv4.ip_forward` is 1. The manager sets it if it was off and puts it back afterwards.
+
+Then there is the source address. A packet leaving the container is stamped `10.77.N.2`, an address no router outside this machine knows how to reply to. An iptables `MASQUERADE` rule in the `nat` table rewrites the source to the host's own address on the way out, remembers the connection, and rewrites the destination on the reply. This is the same NAT a home router does for every device in the house. The rule is added for this container's subnet and deleted on exit.
+
+The proof used here is deliberately local: the test pings the host's default gateway from the container. With `--net=link` that fails with "Network is unreachable", and with `--net=nat` it succeeds with a TTL one lower than a direct ping would show, which means it went through the host. The test first checks that the host itself can ping the gateway, and skips if it can't, so the comparison means something. Nothing in the tests depends on reaching the internet.
+
+`--net=nat` also writes `/etc/resolv.conf` inside the container from the host's resolvers, skipping loopback ones such as `127.0.0.53`, which would point at the container's own empty loopback. If none are left it uses `8.8.8.8`.
+
+What was not checked: **DNS was never actually resolved.** The file is written and its contents are tested, but no name lookup was made, because this sandbox's tooling refused a DNS probe. Whether resolution works depends on the environment, and so does anything beyond the gateway. Other limits: hosts whose firewall drops forwarded packets by default (Docker's own rules, `ufw`) need extra `FORWARD` rules that this doesn't add. Teardown restores `ip_forward` to what it was, which is wrong if two NAT containers overlap. Cleanup of a run that dies halfway through network setup is covered only for the case where `ip` is missing.
+
+Try it: `./tiny-docker run --net=link sh -c 'ip addr; ip route'`, and from another terminal ping the container's `10.77.N.2`.

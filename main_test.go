@@ -338,3 +338,168 @@ func TestCgroupExistsWhileRunningAndIsCleanedUp(t *testing.T) {
 		t.Errorf("cgroup folders left behind: %d before, %d after", before, after)
 	}
 }
+
+// --- networking (steps 6 and 7) ---
+
+func needTools(t *testing.T, tools ...string) {
+	t.Helper()
+	for _, tool := range tools {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("needs %q on the host", tool)
+		}
+	}
+}
+
+// hostGateway returns the host's default gateway, or skips if the host
+// cannot even reach it itself (then the test would prove nothing).
+func hostGateway(t *testing.T) string {
+	t.Helper()
+	out, _ := exec.Command("ip", "route", "show", "default").Output()
+	f := strings.Fields(string(out))
+	for i, w := range f {
+		if w == "via" && i+1 < len(f) {
+			if exec.Command("ping", "-c", "1", "-W", "2", f[i+1]).Run() != nil {
+				t.Skipf("host cannot ping its own gateway %s", f[i+1])
+			}
+			return f[i+1]
+		}
+	}
+	t.Skip("host has no default gateway")
+	return ""
+}
+
+func hostLeftovers(t *testing.T) (veths, rules int, forward string) {
+	t.Helper()
+	links, _ := exec.Command("ip", "-o", "link").Output()
+	veths = strings.Count(string(links), "tdh")
+	nat, _ := exec.Command("iptables", "-t", "nat", "-S", "POSTROUTING").Output()
+	rules = strings.Count(string(nat), "10.77.")
+	b, _ := os.ReadFile("/proc/sys/net/ipv4/ip_forward")
+	return veths, rules, strings.TrimSpace(string(b))
+}
+
+func TestNetNoneHasOnlyLoopback(t *testing.T) {
+	bin := build(t)
+	code, out := runBin(t, bin, "run", "ip", "-o", "link")
+	if code != 0 {
+		t.Fatalf("exit %d: %q", code, out)
+	}
+	if !strings.Contains(out, "lo:") || strings.Contains(out, "eth0") || strings.Contains(out, "ifb0") {
+		t.Errorf("container should see only lo, got %q", out)
+	}
+	// Loopback works, so the container can talk to itself.
+	if code, out := runBin(t, bin, "run", "ping", "-c", "1", "-W", "2", "127.0.0.1"); code != 0 {
+		t.Errorf("loopback ping failed: %q", out)
+	}
+	// And nothing else is reachable: there is no route anywhere.
+	if code, _ := runBin(t, bin, "run", "ping", "-c", "1", "-W", "1", "192.0.2.1"); code == 0 {
+		t.Error("a --net=none container reached an outside address")
+	}
+}
+
+func TestBadNetOptionIsRejected(t *testing.T) {
+	bin := build(t)
+	code, out := runBin(t, bin, "run", "--net=bridge", "true")
+	if code != 2 || !strings.Contains(out, "bad --net") {
+		t.Errorf("code %d output %q", code, out)
+	}
+}
+
+func TestLinkPingsBothWays(t *testing.T) {
+	needTools(t, "ip", "ping")
+	bin := build(t)
+
+	// container -> host: ping the default route's gateway, which is the host end.
+	code, out := runBin(t, bin, "run", "--net=link", "sh", "-c",
+		"ping -c 1 -W 2 $(ip route | awk '/default|10.77/ {print $1}' | head -1 | sed 's#0/24#1#')")
+	if code != 0 {
+		t.Errorf("container could not ping the host end: code %d output %q", code, out)
+	}
+
+	// host -> container, while it runs.
+	mgr := exec.Command(bin, "run", "--net=link", "sleep", "30")
+	if err := mgr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_, _, ctrIP := subnetFor(mgr.Process.Pid)
+	ok := false
+	for i := 0; i < 50 && !ok; i++ {
+		time.Sleep(100 * time.Millisecond)
+		ok = exec.Command("ping", "-c", "1", "-W", "1", ctrIP).Run() == nil
+	}
+	killContainer(t, mgr)
+	if !ok {
+		t.Errorf("host could not ping the container at %s", ctrIP)
+	}
+}
+
+// killContainer SIGKILLs the container's process from the host and waits for
+// the manager to finish its cleanup.
+func killContainer(t *testing.T, mgr *exec.Cmd) {
+	t.Helper()
+	var ctr string
+	for i := 0; i < 50 && ctr == ""; i++ {
+		b, _ := exec.Command("ps", "-o", "pid=", "--ppid", strconv.Itoa(mgr.Process.Pid)).Output()
+		ctr = strings.TrimSpace(string(b))
+		if ctr == "" {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if ctr == "" {
+		t.Fatal("never found the container process")
+	}
+	exec.Command("kill", "-9", strings.Fields(ctr)[0]).Run()
+	mgr.Wait()
+}
+
+func TestNATReachesOutsideAndLinkDoesNot(t *testing.T) {
+	needTools(t, "ip", "iptables", "ping")
+	gw := hostGateway(t) // control: the host itself can reach it
+	bin := build(t)
+
+	if code, out := runBin(t, bin, "run", "--net=link", "ping", "-c", "1", "-W", "2", gw); code == 0 {
+		t.Errorf("--net=link reached %s; should be cut off: %q", gw, out)
+	}
+	if code, out := runBin(t, bin, "run", "--net=nat", "ping", "-c", "1", "-W", "2", gw); code != 0 {
+		t.Errorf("--net=nat could not reach %s: code %d output %q", gw, code, out)
+	}
+}
+
+func TestNATWritesResolvConf(t *testing.T) {
+	needTools(t, "ip", "iptables")
+	bin := build(t)
+	code, out := runBin(t, bin, "run", "--net=nat", "cat", "/etc/resolv.conf")
+	if code != 0 || !strings.Contains(out, "nameserver ") {
+		t.Errorf("code %d output %q", code, out)
+	}
+	if strings.Contains(out, "nameserver 127.") {
+		t.Errorf("loopback resolver copied into the container: %q", out)
+	}
+}
+
+func TestNetworkIsCleanedUp(t *testing.T) {
+	needTools(t, "ip", "iptables")
+	bin := build(t)
+	v0, r0, f0 := hostLeftovers(t)
+	for _, mode := range []string{"link", "nat"} {
+		runBin(t, bin, "run", "--net="+mode, "true")
+		// Also when the container is killed from outside.
+		mgr := exec.Command(bin, "run", "--net="+mode, "sleep", "30")
+		if err := mgr.Start(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(500 * time.Millisecond)
+		killContainer(t, mgr)
+	}
+	// A run that fails before building anything (no `ip` on the PATH) must
+	// not leave anything behind either. This does not exercise a failure
+	// halfway through setup.
+	cmd := exec.Command(bin, "run", "--net=nat", "true")
+	cmd.Env = append(os.Environ(), "PATH=/nonexistent")
+	cmd.Run()
+
+	v1, r1, f1 := hostLeftovers(t)
+	if v1 != v0 || r1 != r0 || f1 != f0 {
+		t.Errorf("host changed: veths %d->%d, nat rules %d->%d, ip_forward %q->%q", v0, v1, r0, r1, f0, f1)
+	}
+}

@@ -4,9 +4,12 @@
 // Step 3: give it its own process list (PID + mount namespaces, fresh /proc).
 // Step 4: swap its root filesystem (pivot_root into ./rootfs).
 // Step 5: cap its memory and process count (cgroups).
+// Step 6: give it its own network stack and a virtual cable to the host.
+// Step 7: let it reach beyond the host (forwarding, NAT, DNS settings).
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -40,89 +43,135 @@ func rootfsDir() (string, error) {
 	return abs, nil
 }
 
-const usage = "usage: tiny-docker run [--memory=64m] [--pids=20] <program> [args...]"
+const usage = "usage: tiny-docker run [--memory=64m] [--pids=20] [--net=none|link|nat] <program> [args...]"
 
 func main() {
 	if len(os.Args) >= 3 {
 		switch os.Args[1] {
 		case "run":
-			l, rest, err := parseFlags(os.Args[2:])
+			o, rest, err := parseFlags(os.Args[2:])
 			if err != nil || len(rest) == 0 {
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
 				}
 				break
 			}
-			os.Exit(run(l, rest[0], rest[1:]))
+			os.Exit(run(o, rest[0], rest[1:]))
 		case "child":
 			// Internal: tiny-docker re-runs itself with this word, inside the
-			// new namespaces: child <rootfs> <cgroup> <program> [args...].
-			// Never returns on success.
-			if len(os.Args) >= 5 {
-				child(os.Args[2], os.Args[3], os.Args[4], os.Args[5:])
-			}
+			// new namespaces: child <program> [args...], with its settings
+			// arriving as JSON on file descriptor 3. Never returns on success.
+			child(os.Args[2], os.Args[3:])
 		}
 	}
 	fmt.Fprintln(os.Stderr, usage)
 	os.Exit(2)
 }
 
-// parseFlags reads the --memory and --pids options that come before the
-// program name and returns what is left.
-func parseFlags(args []string) (limits, []string, error) {
-	var l limits
+// options are everything the command line can ask for.
+type options struct {
+	limits
+	net string
+}
+
+// parseFlags reads the options that come before the program name and returns
+// what is left.
+func parseFlags(args []string) (options, []string, error) {
+	o := options{net: netNone}
 	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
 		name, value, _ := strings.Cut(strings.TrimPrefix(args[0], "--"), "=")
 		switch name {
 		case "memory":
 			n, err := parseSize(value)
 			if err != nil {
-				return l, nil, err
+				return o, nil, err
 			}
-			l.memoryBytes = n
+			o.memoryBytes = n
 		case "pids":
 			n, err := strconv.Atoi(value)
 			if err != nil || n <= 0 {
-				return l, nil, fmt.Errorf("bad --pids %q (use a positive number)", value)
+				return o, nil, fmt.Errorf("bad --pids %q (use a positive number)", value)
 			}
-			l.pids = n
+			o.pids = n
+		case "net":
+			if value != netNone && value != netLink && value != netNAT {
+				return o, nil, fmt.Errorf("bad --net %q (use none, link or nat)", value)
+			}
+			o.net = value
 		default:
-			return l, nil, fmt.Errorf("unknown option --%s", name)
+			return o, nil, fmt.Errorf("unknown option --%s", name)
 		}
 		args = args[1:]
 	}
-	return l, args, nil
+	return o, args, nil
+}
+
+// childConfig is what the manager tells the child once the host side is
+// ready. It travels over a pipe, which also makes the child wait.
+type childConfig struct {
+	Rootfs string
+	Cgroup string
+	Net    netPlan
 }
 
 // run is the manager. It starts a copy of tiny-docker itself ("child") in a
 // new UTS namespace, waits for it, prints the status and returns it.
 // Status follows the shell convention: the exit code, 128+N if killed by
 // signal N, and 127 if the program could not be started at all.
-func run(l limits, program string, args []string) int {
-	rootfs, err := rootfsDir()
-	if err != nil {
+func run(o options, program string, args []string) int {
+	fail := func(err error) int {
 		fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
 		return 127
+	}
+	rootfs, err := rootfsDir()
+	if err != nil {
+		return fail(err)
 	}
 	// One cgroup per container, named after this manager's process ID.
 	cg := "tiny-docker-" + strconv.Itoa(os.Getpid())
 	defer removeCgroups(cg)
-	if err := createCgroups(cg, l); err != nil {
-		fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
-		return 127
+	if err := createCgroups(cg, o.limits); err != nil {
+		return fail(err)
 	}
-	cmd := exec.Command("/proc/self/exe", append([]string{"child", rootfs, cg, program}, args...)...)
+
+	// The child starts first and waits on this pipe, because the network
+	// cable can only be built once the child (and its namespace) exists.
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		return fail(err)
+	}
+	defer pipeW.Close()
+	cmd := exec.Command("/proc/self/exe", append([]string{"child", program}, args...)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	cmd.ExtraFiles = []*os.File{pipeR} // becomes file descriptor 3 in the child
 	// NEWUTS: its own hostname. NEWPID: its own process numbering, so the
 	// child is PID 1 and sees no one else. NEWNS: its own mount table, so the
-	// /proc remount below cannot touch the host's.
+	// /proc remount below cannot touch the host's. NEWNET: its own network
+	// interfaces, addresses, routes and ports.
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
+		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET,
+	}
+	if err := cmd.Start(); err != nil {
+		pipeR.Close()
+		return fail(fmt.Errorf("cannot start container: %w", err))
+	}
+	pipeR.Close() // the child has its own copy
+
+	hn, plan, err := setupHostNet(o.net, os.Getpid(), cmd.Process.Pid)
+	defer hn.teardown()
+	if err == nil {
+		err = json.NewEncoder(pipeW).Encode(childConfig{Rootfs: rootfs, Cgroup: cg, Net: plan})
+	}
+	pipeW.Close()
+	if err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		return fail(err)
 	}
 
-	err = cmd.Run()
+	err = cmd.Wait()
 
 	var status int
 	var exitErr *exec.ExitError
@@ -134,8 +183,8 @@ func run(l limits, program string, args []string) int {
 		if ws.Signaled() {
 			status = 128 + int(ws.Signal())
 			fmt.Fprintf(os.Stderr, "tiny-docker: killed by signal %d (%v)\n", int(ws.Signal()), ws.Signal())
-			if l.memoryBytes > 0 && memoryFailures(cg) > 0 {
-				fmt.Fprintf(os.Stderr, "tiny-docker: the memory limit (%d bytes) was hit\n", l.memoryBytes)
+			if o.memoryBytes > 0 && memoryFailures(cg) > 0 {
+				fmt.Fprintf(os.Stderr, "tiny-docker: the memory limit (%d bytes) was hit\n", o.memoryBytes)
 			}
 		} else {
 			status = ws.ExitStatus()
@@ -149,14 +198,24 @@ func run(l limits, program string, args []string) int {
 	return status
 }
 
-// child runs inside the new namespaces. It joins the cgroups, sets the
-// hostname, swaps the root filesystem, mounts a fresh /proc, then replaces
-// itself with the program.
-func child(rootfs, cgroup, program string, args []string) {
+// child runs inside the new namespaces. It waits for the manager's settings,
+// joins the cgroups, sets the hostname, swaps the root filesystem, mounts a
+// fresh /proc and /dev, sets up its network, then replaces itself with the
+// program.
+func child(program string, args []string) {
 	die := func(what string, err error) {
 		fmt.Fprintf(os.Stderr, "tiny-docker: %s: %v\n", what, err)
 		os.Exit(127)
 	}
+
+	// Wait for the manager to finish building the host side, then read what
+	// it decided. If it gave up, the pipe closes empty and so do we; the
+	// manager has already said why.
+	var cfg childConfig
+	if err := json.NewDecoder(os.NewFile(3, "config")).Decode(&cfg); err != nil {
+		os.Exit(127)
+	}
+	rootfs, cgroup := cfg.Rootfs, cfg.Cgroup
 
 	// Join the cgroups first, while the host's /sys is still visible, and
 	// before anything else starts. Everything below, and the program, then
@@ -208,6 +267,12 @@ func child(rootfs, cgroup, program string, args []string) {
 	// to use: 1,3 is "discard everything", 1,5 is "endless zeros".
 	if err := mountDev(); err != nil {
 		die("cannot set up /dev", err)
+	}
+
+	// Bring up this end of the network, using the container's own busybox.
+	// It has to come after the root swap because /bin/ip is the container's.
+	if err := configureContainerNet(cfg.Net); err != nil {
+		die("cannot configure network", err)
 	}
 
 	// Cut the host's filesystem loose and delete the doorway. MNT_DETACH
