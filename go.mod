@@ -1,3 +1,3 @@
-module tiny-docker
+module limpet
 
 go 1.24

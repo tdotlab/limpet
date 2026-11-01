@@ -1,4 +1,4 @@
-// tiny-docker: a container runtime built step by step from scratch.
+// limpet: a container runtime built step by step from scratch.
 // Step 1: run a program as a child process and report how it ended.
 // Step 2: give that child its own hostname (a UTS namespace).
 // Step 3: give it its own process list (PID + mount namespaces, fresh /proc).
@@ -29,9 +29,9 @@ const containerHostname = "container"
 const containerPath = "/usr/sbin:/usr/bin:/sbin:/bin"
 
 // rootfsDir is the folder that becomes the container's /. Build it with
-// ./make-rootfs.sh. TINY_DOCKER_ROOTFS overrides the default ./rootfs.
+// ./make-rootfs.sh. LIMPET_ROOTFS overrides the default ./rootfs.
 func rootfsDir() (string, error) {
-	dir := os.Getenv("TINY_DOCKER_ROOTFS")
+	dir := os.Getenv("LIMPET_ROOTFS")
 	if dir == "" {
 		dir = "rootfs"
 	}
@@ -46,10 +46,10 @@ func rootfsDir() (string, error) {
 }
 
 const usage = `usage:
-  tiny-docker run [--image=NAME] [--memory=64m] [--pids=20] [--net=none|link|nat] <program> [args...]
-  tiny-docker import <name> <folder>      make a one-layer image from a folder
-  tiny-docker build --from=NAME --tag=NAME [run options] <program> [args...]
-  tiny-docker images                      list images and their layers`
+  limpet run [--image=NAME] [--memory=64m] [--pids=20] [--net=none|link|nat] <program> [args...]
+  limpet import <name> <folder>      make a one-layer image from a folder
+  limpet build --from=NAME --tag=NAME [run options] <program> [args...]
+  limpet images                      list images and their layers`
 
 func main() {
 	args := os.Args[1:]
@@ -62,7 +62,7 @@ func main() {
 			}
 			if err != nil || len(rest) == 0 {
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+					fmt.Fprintf(os.Stderr, "limpet: %v\n", err)
 				}
 				break
 			}
@@ -74,7 +74,7 @@ func main() {
 				break
 			}
 			if err := importImage(args[1], args[2]); err != nil {
-				fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+				fmt.Fprintf(os.Stderr, "limpet: %v\n", err)
 				os.Exit(1)
 			}
 			os.Exit(0)
@@ -83,12 +83,12 @@ func main() {
 				break
 			}
 			if err := listImages(os.Stdout); err != nil {
-				fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+				fmt.Fprintf(os.Stderr, "limpet: %v\n", err)
 				os.Exit(1)
 			}
 			os.Exit(0)
 		case "child":
-			// Internal: tiny-docker re-runs itself with this word, inside the
+			// Internal: limpet re-runs itself with this word, inside the
 			// new namespaces: child <program> [args...], with its settings
 			// arriving as JSON on file descriptor 3. Never returns on success.
 			if len(args) >= 2 {
@@ -113,26 +113,26 @@ func buildCmd(args []string) int {
 	}
 	if err != nil || o.from == "" || len(rest) == 0 {
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+			fmt.Fprintf(os.Stderr, "limpet: %v\n", err)
 		}
 		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}
 	store, err := storeDir()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+		fmt.Fprintf(os.Stderr, "limpet: %v\n", err)
 		return 127
 	}
 	base, err := loadImage(store, o.from)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+		fmt.Fprintf(os.Stderr, "limpet: %v\n", err)
 		return 127
 	}
 	o.image = o.from
 	o.afterRun = func(upper string) error { return commitLayer(store, base, o.tag, upper, o.net) }
 	status := run(o, rest[0], rest[1:])
 	if status != 0 {
-		fmt.Fprintf(os.Stderr, "tiny-docker: build failed (status %d), nothing was saved\n", status)
+		fmt.Fprintf(os.Stderr, "limpet: build failed (status %d), nothing was saved\n", status)
 	}
 	return status
 }
@@ -193,13 +193,13 @@ type childConfig struct {
 	Overlay *overlayPlan // set when running an image; Rootfs is then its merged folder
 }
 
-// run is the manager. It starts a copy of tiny-docker itself ("child") in a
+// run is the manager. It starts a copy of limpet itself ("child") in a
 // new UTS namespace, waits for it, prints the status and returns it.
 // Status follows the shell convention: the exit code, 128+N if killed by
 // signal N, and 127 if the program could not be started at all.
 func run(o options, program string, args []string) int {
 	fail := func(err error) int {
-		fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+		fmt.Fprintf(os.Stderr, "limpet: %v\n", err)
 		return 127
 	}
 	var rootfs string
@@ -225,7 +225,7 @@ func run(o options, program string, args []string) int {
 		return fail(err)
 	}
 	// One cgroup per container, named after this manager's process ID.
-	cg := "tiny-docker-" + strconv.Itoa(os.Getpid())
+	cg := "limpet-" + strconv.Itoa(os.Getpid())
 	defer removeCgroups(cg)
 	if err := createCgroups(cg, o.limits); err != nil {
 		return fail(err)
@@ -295,19 +295,19 @@ func run(o options, program string, args []string) int {
 		ws := exitErr.Sys().(syscall.WaitStatus)
 		if ws.Signaled() {
 			status = 128 + int(ws.Signal())
-			fmt.Fprintf(os.Stderr, "tiny-docker: killed by signal %d (%v)\n", int(ws.Signal()), ws.Signal())
+			fmt.Fprintf(os.Stderr, "limpet: killed by signal %d (%v)\n", int(ws.Signal()), ws.Signal())
 			if o.memoryBytes > 0 && memoryFailures(cg) > 0 {
-				fmt.Fprintf(os.Stderr, "tiny-docker: the memory limit (%d bytes) was hit\n", o.memoryBytes)
+				fmt.Fprintf(os.Stderr, "limpet: the memory limit (%d bytes) was hit\n", o.memoryBytes)
 			}
 		} else {
 			status = ws.ExitStatus()
 		}
 	default:
 		// Most likely the namespace could not be created (not root).
-		fmt.Fprintf(os.Stderr, "tiny-docker: cannot start container: %v\n", err)
+		fmt.Fprintf(os.Stderr, "limpet: cannot start container: %v\n", err)
 		return 127
 	}
-	fmt.Fprintf(os.Stderr, "tiny-docker: exit status %d\n", status)
+	fmt.Fprintf(os.Stderr, "limpet: exit status %d\n", status)
 	if status == 0 && o.afterRun != nil {
 		if err := o.afterRun(overlay.Upper); err != nil {
 			return fail(err)
@@ -322,7 +322,7 @@ func run(o options, program string, args []string) int {
 // program.
 func child(program string, args []string) {
 	die := func(what string, err error) {
-		fmt.Fprintf(os.Stderr, "tiny-docker: %s: %v\n", what, err)
+		fmt.Fprintf(os.Stderr, "limpet: %s: %v\n", what, err)
 		os.Exit(127)
 	}
 
@@ -417,7 +417,7 @@ func child(program string, args []string) {
 	if err == nil {
 		err = syscall.Exec(path, append([]string{program}, args...), os.Environ())
 	}
-	fmt.Fprintf(os.Stderr, "tiny-docker: cannot start %q: %v\n", program, err)
+	fmt.Fprintf(os.Stderr, "limpet: cannot start %q: %v\n", program, err)
 	os.Exit(127)
 }
 

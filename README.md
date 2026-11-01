@@ -1,32 +1,36 @@
-# tiny-docker
+# limpet
 
 A container runtime built step by step from scratch, to learn what Docker actually does. The goal is learning, not a runtime anyone should use. A container turns out to be an ordinary Linux process that the kernel limits in what it can see (namespaces), what it can use (cgroups) and which files it has (its root filesystem). Each step adds one of those.
 
+**Status: a learning project, not hardened.** It runs as root, changes firewall rules and has had no security review. Don't run untrusted code in it, and don't use it where you'd use Docker. It started life as `tiny-docker` inside a scratch monorepo and was split out with its history; the early commit messages use the old name. It was built and tested in a Claude Code cloud sandbox, which is what the "sandbox" notes below refer to: a Linux VM with cgroup v1, a filtering network proxy, and root.
+
+Where this might go: layers here are plain folders and a container is a throwaway writable layer on top, which makes it cheap to snapshot a running container and branch from the snapshot. That's the idea worth exploring beyond re-deriving Docker. Nothing is built toward it yet.
+
 ## Setup
 
-Go 1.24 or newer, standard library only. Steps 6 and 7 (`--net=link` and `--net=nat`) need `ip` and, for nat, `iptables` on the host: `apt-get install iproute2 iptables`. Inside the container the root filesystem's own busybox does the work. Step 5 needs cgroup v1 (separate `memory` and `pids` folders under `/sys/fs/cgroup`), which is what this sandbox has. A machine on cgroup v2 would need different file names and is not handled. The root filesystem is built by `make-rootfs.sh`, which needs `apt` and the Ubuntu package archive (Debian also works). Linux and root are needed from step 2 onward, since namespaces and cgroups are Linux kernel features. Without root, `run` fails to start and the tests skip themselves.
+Go 1.24 or newer, standard library only. Steps 6 and 7 (`--net=link` and `--net=nat`) need `ip` and, for nat, `iptables` on the host: `apt-get install iproute2 iptables`. Inside the container the root filesystem's own busybox does the work. Step 5 needs cgroup v1 (separate `memory` and `pids` folders under `/sys/fs/cgroup`), which is what the cloud sandbox it was built in has. A machine on cgroup v2 would need different file names and is not handled. The root filesystem is built by `make-rootfs.sh`, which needs `apt` and the Ubuntu package archive (Debian also works). Linux and root are needed from step 2 onward, since namespaces and cgroups are Linux kernel features. Without root, `run` fails to start and the tests skip themselves.
 
 ## Usage
 
 ```bash
-cd projects/tiny-docker
+cd projects/limpet
 ./make-rootfs.sh                      # once, builds ./rootfs
-go build -o tiny-docker .
-./tiny-docker run [--memory=64m] [--pids=20] [--net=none|link|nat] <program> [args...]  # needs root
+go build -o limpet .
+./limpet run [--memory=64m] [--pids=20] [--net=none|link|nat] <program> [args...]  # needs root
 
 # images (step 8)
-./tiny-docker import base ./rootfs                         # folder -> one-layer image
-./tiny-docker build --from=base --tag=app sh -c 'echo hi > /hello'   # run a command, keep its changes as a new layer
-./tiny-docker run --image=app cat /hello
-./tiny-docker images                                       # names, layer ids, sizes
+./limpet import base ./rootfs                         # folder -> one-layer image
+./limpet build --from=base --tag=app sh -c 'echo hi > /hello'   # run a command, keep its changes as a new layer
+./limpet run --image=app cat /hello
+./limpet images                                       # names, layer ids, sizes
 ```
 
-`go run` works too, but it prints its own extra "exit status" line and always exits 1 when the program fails. The program name is looked up inside the container, so use `sh` or `ls`, not host paths. `TINY_DOCKER_ROOTFS=/some/dir` points at a different root filesystem. Without `--image`, the container runs on that plain folder and writes to it directly. `TINY_DOCKER_STORE=/some/dir` moves the image store (default `./store`, git-ignored).
+`go run` works too, but it prints its own extra "exit status" line and always exits 1 when the program fails. The program name is looked up inside the container, so use `sh` or `ls`, not host paths. `LIMPET_ROOTFS=/some/dir` points at a different root filesystem. Without `--image`, the container runs on that plain folder and writes to it directly. `LIMPET_STORE=/some/dir` moves the image store (default `./store`, git-ignored).
 
 Run the tests:
 
 ```bash
-cd projects/tiny-docker
+cd projects/limpet
 go test ./... -v
 ```
 
@@ -49,21 +53,21 @@ Later steps are decided as we go. Nothing planned. Candidates: port forwarding, 
 
 `run` starts the program, waits for it, and exits with the same status. The status line goes to stderr so it never mixes with the program's own output.
 
-Go's `cmd.Run()` does the starting and the waiting for you. Underneath it is one `clone` system call (with a flag that pauses the parent until the child execs), then an exec. That is the same fork, exec, wait pattern as tiny-shell's step 3. Everything a container does later hangs off that child: the runtime sets up restrictions around it, then starts it.
+Go's `cmd.Run()` does the starting and the waiting for you. Underneath it is one `clone` system call (with a flag that pauses the parent until the child execs), then an exec. That is the classic fork, exec, wait pattern of a Unix shell. Everything a container does later hangs off that child: the runtime sets up restrictions around it, then starts it.
 
 The status follows the shell convention. A normal exit gives its own code, 0 to 255. A program killed by signal N gives 128+N, so `kill -9` shows 137. A program that can't be started at all, such as an unknown name, gives 127. Go reports the first two through `ExitError` and the last as a plain error, which is why `run` has three branches.
 
-The child inherits stdin, stdout and stderr from tiny-docker, so it reads and writes the same terminal.
+The child inherits stdin, stdout and stderr from limpet, so it reads and writes the same terminal.
 
 ### Step 2: a private hostname
 
 The hostname is one of several things the kernel keeps per "namespace". Normally every process shares one namespace, so renaming the machine renames it for everyone. A new UTS namespace gets a copy of the current hostname, and from then on changes made inside it stay inside it. The one flag that does this is `CLONE_NEWUTS`, set on the child through `SysProcAttr.Cloneflags`.
 
-The hostname has to be set after the namespace exists but before the user's program starts, and Go can't put code in that gap. Go has no plain `fork()`: its runtime runs several threads, and a forked copy would keep only one of them. So tiny-docker starts a second copy of itself, `/proc/self/exe child <program> ...`, already inside the new namespace. That copy calls `Sethostname("container")` and then replaces itself with the real program using `syscall.Exec`, the same swap as tiny-shell's step 2. This re-exec pattern is also how runc does it. `child` is an internal word, not something to type by hand.
+The hostname has to be set after the namespace exists but before the user's program starts, and Go can't put code in that gap. Go has no plain `fork()`: its runtime runs several threads, and a forked copy would keep only one of them. So limpet starts a second copy of itself, `/proc/self/exe child <program> ...`, already inside the new namespace. That copy calls `Sethostname("container")` and then replaces itself with the real program using `syscall.Exec`, the same swap a shell does to run a command. This re-exec pattern is also how runc does it. `child` is an internal word, not something to type by hand.
 
 Because of the swap, the program is the same process the manager started, so the manager's wait and status reporting from step 1 work unchanged.
 
-Check it by hand: `hostname` on the host, then `tiny-docker run sh -c 'hostname; hostname boom; hostname'`. The program sees `container`, can rename itself to `boom`, and the host's name never changes. The test does the first half of that.
+Check it by hand: `hostname` on the host, then `limpet run sh -c 'hostname; hostname boom; hostname'`. The program sees `container`, can rename itself to `boom`, and the host's name never changes. The test does the first half of that.
 
 The hostname is fixed at `container` for now.
 
@@ -81,11 +85,11 @@ Because the child is PID 1, it keeps that PID when `syscall.Exec` swaps in the p
 
 PID 1 gets special treatment from the kernel: a signal sent from inside its own namespace is dropped unless the program installed a handler for it. So `kill -9 $$` inside the container does nothing, while the same kill sent from the host works and the manager reports 137. That's also why a container's main process often needs to handle SIGTERM itself or `docker stop` hangs until it gets force-killed. The step 1 test that killed the program from inside had to be rewritten to kill it from outside.
 
-Try it: `tiny-docker run sh -c 'echo $$; ps -o pid,ppid,comm'` shows PID 1 and almost nothing else.
+Try it: `limpet run sh -c 'echo $$; ps -o pid,ppid,comm'` shows PID 1 and almost nothing else.
 
 ### Step 4: a different `/`
 
-`make-rootfs.sh` builds the new root: an ordinary folder holding one static program, `busybox`, which implements `sh`, `ls`, `ps` and about 270 other commands, with one symlink per command. Alpine Linux is built the same way, and a real image would just be a bigger folder from a downloaded tarball. The first plan was to download Alpine's official tarball, but this sandbox's network policy blocks `dl-cdn.alpinelinux.org`, and Docker Hub rate-limited the pull with a 429. The Ubuntu `busybox-static` package was reachable, so that is the source. Swap in any other folder with `TINY_DOCKER_ROOTFS`.
+`make-rootfs.sh` builds the new root: an ordinary folder holding one static program, `busybox`, which implements `sh`, `ls`, `ps` and about 270 other commands, with one symlink per command. Alpine Linux is built the same way, and a real image would just be a bigger folder from a downloaded tarball. The first plan was to download Alpine's official tarball, but this sandbox's network policy blocks `dl-cdn.alpinelinux.org`, and Docker Hub rate-limited the pull with a 429. The Ubuntu `busybox-static` package was reachable, so that is the source. Swap in any other folder with `LIMPET_ROOTFS`.
 
 The child then does five things in order, inside its private mount namespace:
 
@@ -99,7 +103,7 @@ The child then does five things in order, inside its private mount namespace:
 
 The program is looked up on the container's `PATH` (`/usr/sbin:/usr/bin:/sbin:/bin`), not the host's. The child also has to `Chdir("/")` after the pivot, because its working directory would otherwise still point into the old root.
 
-What it doesn't have yet: `/dev` is an empty folder until step 5, so programs that open `/dev/null` fail, and there is no `/etc/passwd`. `/proc/mounts` inside shows `/dev/vda / ext4`, which is the host's disk mounted at the rootfs folder, not a second copy of anything. Try `./tiny-docker run sh -c 'ls /; ls /home'`.
+What it doesn't have yet: `/dev` is an empty folder until step 5, so programs that open `/dev/null` fail, and there is no `/etc/passwd`. `/proc/mounts` inside shows `/dev/vda / ext4`, which is the host's disk mounted at the rootfs folder, not a second copy of anything. Try `./limpet run sh -c 'ls /; ls /home'`.
 
 ### Step 5: a budget
 
@@ -112,7 +116,7 @@ The manager creates the cgroup and sets the limits before starting the child. Th
 
 The first fork-bomb attempt proved nothing. Every forked job failed because the shell opens `/dev/null` for background jobs, and `/dev` was empty, so the failure was real but for the wrong reason. This step therefore adds the missing piece: a tmpfs mounted on `/dev` with `null`, `zero`, `random` and `urandom` made by `mknod`. Each is a pair of numbers (major, minor) that tells the kernel which driver the file talks to. The fork-bomb test now has a control: the same loop with a roomy limit must succeed, so the failing run is known to fail because of the cap and nothing else. The memory test works the same way.
 
-Try it: `./tiny-docker run --pids=20 sh -c 'while true; do sleep 30 & done'` and watch it stop at 20, or `./tiny-docker run --memory=32m sh -c 'x=aaaaaaaa; while true; do x="$x$x"; done'`.
+Try it: `./limpet run --pids=20 sh -c 'while true; do sleep 30 & done'` and watch it stop at 20, or `./limpet run --memory=32m sh -c 'x=aaaaaaaa; while true; do x="$x$x"; done'`.
 
 ### Step 6: a network of its own
 
@@ -144,7 +148,7 @@ DNS works: `nslookup github.com` inside a `--net=nat` container returns a real a
 
 The manager owns the cleanup, so it must not die before the container does. Found the hard way: piping a run into `head` closed the output early, SIGPIPE killed the manager, and a MASQUERADE rule plus `ip_forward=1` were left on the host. Now SIGINT, SIGTERM and SIGHUP stop the container (SIGKILL on it, so exit 137) and the normal cleanup runs, and SIGPIPE is ignored. `kill -9` on the manager itself can't be caught and still leaks; a real runtime would sweep stale `tdh*` interfaces and rules on startup, which this doesn't.
 
-Try it: `./tiny-docker run --net=link sh -c 'ip addr; ip route'`, and from another terminal ping the container's `10.77.N.2`.
+Try it: `./limpet run --net=link sh -c 'ip addr; ip route'`, and from another terminal ping the container's `10.77.N.2`.
 
 ### Step 8: images and layers
 
@@ -157,8 +161,12 @@ An image here is `store/images/<name>.json`, a list of layer ids bottom first. L
 Things learned while doing it:
 
 - The first test of deletion looked wrong. After `rm /bin/hostname` in a build, `sh -c hostname` still worked in the new image, because busybox's shell runs applets itself without looking in `/bin`. `ls /bin/hostname` shows the truth (gone in the new image, present in the base).
-- In nat mode the child writes `/etc/resolv.conf`, and that write lands in the top folder, so `build --net=nat` would bake the build machine's DNS settings into the layer. `commitLayer` removes the file if it still has exactly the content tiny-docker wrote. Real Docker avoids this by bind-mounting the file from outside the image.
+- In nat mode the child writes `/etc/resolv.conf`, and that write lands in the top folder, so `build --net=nat` would bake the build machine's DNS settings into the layer. `commitLayer` removes the file if it still has exactly the content limpet wrote. Real Docker avoids this by bind-mounting the file from outside the image.
 - `/dev` and `/proc` are mounted over the merged root, so they never reach the top folder, but `pivot_root` makes (and removes) `.old_root` in it. Since no lower layer has that name, removing it leaves nothing behind, not even a whiteout.
 - overlayfs takes its options as one comma-separated string and separates layers with colons, so the store path can't contain either. Many layers would also hit the mount-option size limit (one page), so this suits a handful, not hundreds.
 
 Not like Docker: layers are folders, not compressed tarballs with content hashes, so there is no way to push, pull or verify them. Ids are random. Nothing garbage-collects layers no image uses. Nothing records the command that made a layer, or environment variables and a default command (`ENV`, `CMD`). A manager killed with `kill -9` leaves its `containers/<pid>` folder behind. The store has to sit on a filesystem overlayfs accepts as an upper layer; only ext4 was tried here.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

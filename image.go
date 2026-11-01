@@ -50,12 +50,12 @@ func checkImageName(name string) error {
 	return nil
 }
 
-// storeDir is where layers and images live. TINY_DOCKER_STORE overrides the
+// storeDir is where layers and images live. LIMPET_STORE overrides the
 // default ./store. It has to be on a filesystem overlayfs can use as its top
 // folder (ext4 and xfs are fine) and its path can't contain "," or ":",
 // which overlayfs uses as separators in its mount options.
 func storeDir() (string, error) {
-	dir := os.Getenv("TINY_DOCKER_STORE")
+	dir := os.Getenv("LIMPET_STORE")
 	if dir == "" {
 		dir = "store"
 	}
@@ -83,7 +83,7 @@ func loadImage(store, name string) (image, error) {
 	}
 	b, err := os.ReadFile(filepath.Join(store, "images", name+".json"))
 	if errors.Is(err, fs.ErrNotExist) {
-		return img, fmt.Errorf("no image named %q (see: tiny-docker images)", name)
+		return img, fmt.Errorf("no image named %q (see: limpet images)", name)
 	}
 	if err != nil {
 		return img, err

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build ./rootfs, the root filesystem tiny-docker swaps in for the container.
+# Build ./rootfs, the root filesystem limpet swaps in for the container.
 # It is one program, busybox (a single static binary that implements sh, ls,
 # cat, ps and a few hundred more commands), plus empty folders. Alpine Linux's
 # whole userland is built the same way. Run as root on Ubuntu or Debian.

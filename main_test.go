@@ -21,7 +21,7 @@ func build(t *testing.T) string {
 	if _, err := os.Stat("rootfs/bin/busybox"); err != nil {
 		t.Fatal("no root filesystem: run ./make-rootfs.sh first")
 	}
-	bin := filepath.Join(t.TempDir(), "tiny-docker")
+	bin := filepath.Join(t.TempDir(), "limpet")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build failed: %v\n%s", err, out)
 	}
@@ -201,7 +201,7 @@ func TestRootFilesystemIsSwapped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(mounts), "tiny-docker/rootfs") {
+	if strings.Contains(string(mounts), "limpet/rootfs") {
 		t.Errorf("container mounts leaked into the host:\n%s", mounts)
 	}
 }
@@ -209,7 +209,7 @@ func TestRootFilesystemIsSwapped(t *testing.T) {
 func TestMissingRootfsIsReported(t *testing.T) {
 	bin := build(t)
 	cmd := exec.Command(bin, "run", "true")
-	cmd.Env = append(os.Environ(), "TINY_DOCKER_ROOTFS=/nonexistent")
+	cmd.Env = append(os.Environ(), "LIMPET_ROOTFS=/nonexistent")
 	out, err := cmd.CombinedOutput()
 	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 127 {
 		t.Errorf("want exit 127, got %v (output %q)", err, out)
@@ -295,7 +295,7 @@ func cgroupLeftovers(t *testing.T) int {
 			t.Fatal(err)
 		}
 		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), "tiny-docker-") {
+			if strings.HasPrefix(e.Name(), "limpet-") {
 				n++
 			}
 		}
@@ -311,7 +311,7 @@ func TestCgroupExistsWhileRunningAndIsCleanedUp(t *testing.T) {
 	if err := mgr.Start(); err != nil {
 		t.Fatal(err)
 	}
-	name := "tiny-docker-" + strconv.Itoa(mgr.Process.Pid)
+	name := "limpet-" + strconv.Itoa(mgr.Process.Pid)
 	memFile := filepath.Join(cgroupDir("memory", name), "memory.limit_in_bytes")
 	pidsFile := filepath.Join(cgroupDir("pids", name), "pids.max")
 
@@ -568,14 +568,14 @@ func TestNetworkIsCleanedUp(t *testing.T) {
 func imageStore(t *testing.T, bin string) string {
 	t.Helper()
 	store := t.TempDir()
-	t.Setenv("TINY_DOCKER_STORE", store)
+	t.Setenv("LIMPET_STORE", store)
 	if code, out := runBin(t, bin, "import", "base", "rootfs"); code != 0 {
 		t.Fatalf("import failed: %d %s", code, out)
 	}
 	return store
 }
 
-// layersOf reads an image's layer ids, bottom first, from `tiny-docker images`.
+// layersOf reads an image's layer ids, bottom first, from `limpet images`.
 func layersOf(t *testing.T, bin, name string) []string {
 	t.Helper()
 	_, out := runBin(t, bin, "images")
