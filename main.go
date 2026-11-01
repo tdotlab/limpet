@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -153,11 +154,27 @@ func run(o options, program string, args []string) int {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET,
 	}
+	// The manager must outlive the container, because it owns the cleanup
+	// (cgroup, veth, firewall rule). Ctrl-C, `kill` and a closed output pipe
+	// (`... | head`) would otherwise kill it and leave all of that behind.
+	// So: those signals stop the container instead, and the normal cleanup
+	// runs when it exits. A closed pipe is simply ignored. SIGKILL cannot be
+	// caught, so `kill -9` on the manager still leaks.
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
+	defer signal.Stop(sigs)
 	if err := cmd.Start(); err != nil {
 		pipeR.Close()
 		return fail(fmt.Errorf("cannot start container: %w", err))
 	}
 	pipeR.Close() // the child has its own copy
+	go func() {
+		for sig := range sigs {
+			if sig != syscall.SIGPIPE {
+				cmd.Process.Kill()
+			}
+		}
+	}()
 
 	hn, plan, err := setupHostNet(o.net, os.Getpid(), cmd.Process.Pid)
 	defer hn.teardown()

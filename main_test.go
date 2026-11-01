@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -474,6 +475,62 @@ func TestNATWritesResolvConf(t *testing.T) {
 	}
 	if strings.Contains(out, "nameserver 127.") {
 		t.Errorf("loopback resolver copied into the container: %q", out)
+	}
+}
+
+// A name is looked up from inside the container. The host must be able to
+// resolve the same name first, otherwise the test would prove nothing.
+func TestNATResolvesAName(t *testing.T) {
+	needTools(t, "ip", "iptables", "getent")
+	const name = "github.com"
+	if exec.Command("getent", "hosts", name).Run() != nil {
+		t.Skipf("host cannot resolve %s itself", name)
+	}
+	bin := build(t)
+	code, out := runBin(t, bin, "run", "--net=nat", "nslookup", name)
+	if code != 0 || !strings.Contains(out, "Name:\t"+name) {
+		t.Errorf("code %d output %q", code, out)
+	}
+	// Without NAT there is no way out, so the same lookup must fail.
+	if code, out := runBin(t, bin, "run", "--net=link", "nslookup", name); code == 0 {
+		t.Errorf("lookup worked without NAT: %q", out)
+	}
+}
+
+// Killing the manager with a catchable signal, or closing its output pipe,
+// must still clean up: that is how Ctrl-C and `... | head` behave.
+func TestManagerSignalsAndClosedPipeStillCleanUp(t *testing.T) {
+	needTools(t, "ip", "iptables")
+	bin := build(t)
+	v0, r0, f0 := hostLeftovers(t)
+
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+		mgr := exec.Command(bin, "run", "--net=nat", "sleep", "30")
+		if err := mgr.Start(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(500 * time.Millisecond)
+		mgr.Process.Signal(sig)
+		mgr.Wait()
+	}
+
+	// Output pipe closed before the manager writes anything.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := exec.Command(bin, "run", "--net=nat", "sh", "-c", "sleep 1; echo hi; exit 3")
+	mgr.Stdout, mgr.Stderr = w, w
+	if err := mgr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	w.Close()
+	mgr.Wait()
+
+	v1, r1, f1 := hostLeftovers(t)
+	if v1 != v0 || r1 != r0 || f1 != f0 {
+		t.Errorf("host changed: veths %d->%d, nat rules %d->%d, ip_forward %q->%q", v0, v1, r0, r1, f0, f1)
 	}
 }
 
