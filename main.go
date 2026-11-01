@@ -3,6 +3,7 @@
 // Step 2: give that child its own hostname (a UTS namespace).
 // Step 3: give it its own process list (PID + mount namespaces, fresh /proc).
 // Step 4: swap its root filesystem (pivot_root into ./rootfs).
+// Step 5: cap its memory and process count (cgroups).
 package main
 
 import (
@@ -11,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -37,35 +40,78 @@ func rootfsDir() (string, error) {
 	return abs, nil
 }
 
+const usage = "usage: tiny-docker run [--memory=64m] [--pids=20] <program> [args...]"
+
 func main() {
 	if len(os.Args) >= 3 {
 		switch os.Args[1] {
 		case "run":
-			os.Exit(run(os.Args[2], os.Args[3:]))
+			l, rest, err := parseFlags(os.Args[2:])
+			if err != nil || len(rest) == 0 {
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+				}
+				break
+			}
+			os.Exit(run(l, rest[0], rest[1:]))
 		case "child":
 			// Internal: tiny-docker re-runs itself with this word, inside the
-			// new namespaces: child <rootfs> <program> [args...].
+			// new namespaces: child <rootfs> <cgroup> <program> [args...].
 			// Never returns on success.
-			if len(os.Args) >= 4 {
-				child(os.Args[2], os.Args[3], os.Args[4:])
+			if len(os.Args) >= 5 {
+				child(os.Args[2], os.Args[3], os.Args[4], os.Args[5:])
 			}
 		}
 	}
-	fmt.Fprintln(os.Stderr, "usage: tiny-docker run <program> [args...]")
+	fmt.Fprintln(os.Stderr, usage)
 	os.Exit(2)
+}
+
+// parseFlags reads the --memory and --pids options that come before the
+// program name and returns what is left.
+func parseFlags(args []string) (limits, []string, error) {
+	var l limits
+	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+		name, value, _ := strings.Cut(strings.TrimPrefix(args[0], "--"), "=")
+		switch name {
+		case "memory":
+			n, err := parseSize(value)
+			if err != nil {
+				return l, nil, err
+			}
+			l.memoryBytes = n
+		case "pids":
+			n, err := strconv.Atoi(value)
+			if err != nil || n <= 0 {
+				return l, nil, fmt.Errorf("bad --pids %q (use a positive number)", value)
+			}
+			l.pids = n
+		default:
+			return l, nil, fmt.Errorf("unknown option --%s", name)
+		}
+		args = args[1:]
+	}
+	return l, args, nil
 }
 
 // run is the manager. It starts a copy of tiny-docker itself ("child") in a
 // new UTS namespace, waits for it, prints the status and returns it.
 // Status follows the shell convention: the exit code, 128+N if killed by
 // signal N, and 127 if the program could not be started at all.
-func run(program string, args []string) int {
+func run(l limits, program string, args []string) int {
 	rootfs, err := rootfsDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
 		return 127
 	}
-	cmd := exec.Command("/proc/self/exe", append([]string{"child", rootfs, program}, args...)...)
+	// One cgroup per container, named after this manager's process ID.
+	cg := "tiny-docker-" + strconv.Itoa(os.Getpid())
+	defer removeCgroups(cg)
+	if err := createCgroups(cg, l); err != nil {
+		fmt.Fprintf(os.Stderr, "tiny-docker: %v\n", err)
+		return 127
+	}
+	cmd := exec.Command("/proc/self/exe", append([]string{"child", rootfs, cg, program}, args...)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -88,6 +134,9 @@ func run(program string, args []string) int {
 		if ws.Signaled() {
 			status = 128 + int(ws.Signal())
 			fmt.Fprintf(os.Stderr, "tiny-docker: killed by signal %d (%v)\n", int(ws.Signal()), ws.Signal())
+			if l.memoryBytes > 0 && memoryFailures(cg) > 0 {
+				fmt.Fprintf(os.Stderr, "tiny-docker: the memory limit (%d bytes) was hit\n", l.memoryBytes)
+			}
 		} else {
 			status = ws.ExitStatus()
 		}
@@ -100,12 +149,20 @@ func run(program string, args []string) int {
 	return status
 }
 
-// child runs inside the new namespaces. It sets the hostname, swaps the root
-// filesystem, mounts a fresh /proc, then replaces itself with the program.
-func child(rootfs, program string, args []string) {
+// child runs inside the new namespaces. It joins the cgroups, sets the
+// hostname, swaps the root filesystem, mounts a fresh /proc, then replaces
+// itself with the program.
+func child(rootfs, cgroup, program string, args []string) {
 	die := func(what string, err error) {
 		fmt.Fprintf(os.Stderr, "tiny-docker: %s: %v\n", what, err)
 		os.Exit(127)
+	}
+
+	// Join the cgroups first, while the host's /sys is still visible, and
+	// before anything else starts. Everything below, and the program, then
+	// counts against the limits.
+	if err := joinCgroups(cgroup); err != nil {
+		die("cannot join cgroup", err)
 	}
 
 	if err := syscall.Sethostname([]byte(containerHostname)); err != nil {
@@ -145,6 +202,14 @@ func child(rootfs, program string, args []string) {
 		die("cannot mount /proc", err)
 	}
 
+	// /dev is empty in the rootfs, and plenty of programs need /dev/null. Put
+	// a small in-memory filesystem there and create the four basic device
+	// files. Each is (major, minor) numbers that tell the kernel which driver
+	// to use: 1,3 is "discard everything", 1,5 is "endless zeros".
+	if err := mountDev(); err != nil {
+		die("cannot set up /dev", err)
+	}
+
 	// Cut the host's filesystem loose and delete the doorway. MNT_DETACH
 	// unmounts it as soon as nothing is using it. After this, the host's
 	// files are unreachable from inside.
@@ -163,4 +228,23 @@ func child(rootfs, program string, args []string) {
 	}
 	fmt.Fprintf(os.Stderr, "tiny-docker: cannot start %q: %v\n", program, err)
 	os.Exit(127)
+}
+
+// mountDev mounts a tmpfs on /dev and creates null, zero, random and urandom.
+func mountDev() error {
+	if err := syscall.Mount("tmpfs", "/dev", "tmpfs", syscall.MS_NOSUID|syscall.MS_STRICTATIME, "mode=755"); err != nil {
+		return err
+	}
+	devices := []struct {
+		name         string
+		major, minor int
+	}{{"null", 1, 3}, {"zero", 1, 5}, {"random", 1, 8}, {"urandom", 1, 9}}
+	old := syscall.Umask(0) // so the files really come out as 0666
+	defer syscall.Umask(old)
+	for _, d := range devices {
+		if err := syscall.Mknod("/dev/"+d.name, syscall.S_IFCHR|0o666, d.major<<8|d.minor); err != nil {
+			return fmt.Errorf("mknod %s: %w", d.name, err)
+		}
+	}
+	return nil
 }

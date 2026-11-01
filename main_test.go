@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -214,5 +215,126 @@ func TestMissingRootfsIsReported(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "make-rootfs.sh") {
 		t.Errorf("error should point at make-rootfs.sh: %q", out)
+	}
+}
+
+func TestDevHasBasicDevices(t *testing.T) {
+	bin := build(t)
+	code, out := runBin(t, bin, "run", "sh", "-c", "echo x > /dev/null && echo wrote")
+	if code != 0 || !strings.Contains(out, "wrote") {
+		t.Errorf("/dev/null unusable: code %d output %q", code, out)
+	}
+	// The container's /dev is its own tmpfs; the host's must be untouched.
+	fi, err := os.Stat("/dev/null")
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		t.Errorf("host /dev/null damaged: %v %v", fi, err)
+	}
+}
+
+func TestBadOptionsAreRejected(t *testing.T) {
+	bin := build(t)
+	for _, c := range []struct{ arg, want string }{
+		{"--bogus=1", "unknown option"},
+		{"--memory=lots", "bad size"},
+		{"--pids=0", "bad --pids"},
+	} {
+		code, out := runBin(t, bin, "run", c.arg, "true")
+		if code != 2 || !strings.Contains(out, c.want) {
+			t.Errorf("%s: code %d output %q, want exit 2 with %q", c.arg, code, out, c.want)
+		}
+	}
+}
+
+const forkLoop = "i=0; while [ $i -lt %d ]; do sleep 30 & i=$((i+1)); done; echo forked-all"
+
+func TestPidsLimitStopsAForkBomb(t *testing.T) {
+	bin := build(t)
+
+	// Control: with room to spare, the same loop works. Without this, the
+	// failure below could be caused by anything.
+	code, out := runBin(t, bin, "run", "--pids=100", "sh", "-c", fmt.Sprintf(forkLoop, 30))
+	if code != 0 || !strings.Contains(out, "forked-all") {
+		t.Fatalf("control run failed: code %d output %q", code, out)
+	}
+
+	// With a cap of 20, forking 200 must be refused by the kernel.
+	code, out = runBin(t, bin, "run", "--pids=20", "sh", "-c", fmt.Sprintf(forkLoop, 200))
+	if code == 0 || strings.Contains(out, "forked-all") {
+		t.Errorf("fork bomb was not stopped: code %d output %q", code, out)
+	}
+	if !strings.Contains(out, "can't fork") {
+		t.Errorf("expected the kernel to refuse a fork, got %q", out)
+	}
+}
+
+func TestMemoryLimitKillsAHog(t *testing.T) {
+	bin := build(t)
+	hog := "x=aaaaaaaaaaaaaaaa; while true; do x=\"$x$x\"; done"
+
+	// Control: a small job under the same limit is fine.
+	if code, out := runBin(t, bin, "run", "--memory=32m", "echo", "fine"); code != 0 {
+		t.Fatalf("control run failed: code %d output %q", code, out)
+	}
+
+	code, out := runBin(t, bin, "run", "--memory=32m", "sh", "-c", hog)
+	if code != 137 {
+		t.Errorf("exit code = %d, want 137 (output %q)", code, out)
+	}
+	if !strings.Contains(out, "memory limit") {
+		t.Errorf("should say the memory limit was hit: %q", out)
+	}
+}
+
+func cgroupLeftovers(t *testing.T) int {
+	t.Helper()
+	n := 0
+	for _, c := range cgroupControllers {
+		entries, err := os.ReadDir(filepath.Join(cgroupRoot, c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "tiny-docker-") {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func TestCgroupExistsWhileRunningAndIsCleanedUp(t *testing.T) {
+	bin := build(t)
+	before := cgroupLeftovers(t)
+
+	mgr := exec.Command(bin, "run", "--memory=64m", "--pids=20", "sleep", "30")
+	if err := mgr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	name := "tiny-docker-" + strconv.Itoa(mgr.Process.Pid)
+	memFile := filepath.Join(cgroupDir("memory", name), "memory.limit_in_bytes")
+	pidsFile := filepath.Join(cgroupDir("pids", name), "pids.max")
+
+	// Wait for the container's process to be inside the cgroup.
+	procs := filepath.Join(cgroupDir("pids", name), "cgroup.procs")
+	var ctr string
+	for i := 0; i < 50 && ctr == ""; i++ {
+		time.Sleep(100 * time.Millisecond)
+		b, _ := os.ReadFile(procs)
+		ctr = strings.TrimSpace(string(b))
+	}
+	if ctr == "" {
+		t.Fatal("no process ever joined the cgroup")
+	}
+	if b, _ := os.ReadFile(memFile); strings.TrimSpace(string(b)) != "67108864" {
+		t.Errorf("memory.limit_in_bytes = %q, want 67108864", b)
+	}
+	if b, _ := os.ReadFile(pidsFile); strings.TrimSpace(string(b)) != "20" {
+		t.Errorf("pids.max = %q, want 20", b)
+	}
+
+	exec.Command("kill", "-9", strings.Fields(ctr)[0]).Run()
+	mgr.Wait()
+	if after := cgroupLeftovers(t); after != before {
+		t.Errorf("cgroup folders left behind: %d before, %d after", before, after)
 	}
 }
