@@ -129,7 +129,7 @@ func buildCmd(args []string) int {
 		return 127
 	}
 	o.image = o.from
-	o.afterRun = func(upper string) error { return commitLayer(store, base, o.tag, upper, o.net) }
+	o.afterRun = func(upper string, plan netPlan) error { return commitLayer(store, base, o.tag, upper, plan) }
 	status := run(o, rest[0], rest[1:])
 	if status != 0 {
 		fmt.Fprintf(os.Stderr, "limpet: build failed (status %d), nothing was saved\n", status)
@@ -141,9 +141,9 @@ func buildCmd(args []string) int {
 type options struct {
 	limits
 	net       string
-	image     string                   // run: the image to start from (empty: plain ./rootfs)
-	from, tag string                   // build: the image to start from, and the name for the result
-	afterRun  func(upper string) error // build: called after a successful run
+	image     string                                 // run: the image to start from (empty: plain ./rootfs)
+	from, tag string                                 // build: the image to start from, and the name for the result
+	afterRun  func(upper string, plan netPlan) error // build: called after a successful run
 }
 
 // parseFlags reads the options that come before the program name and returns
@@ -165,12 +165,20 @@ func parseFlags(args []string) (options, []string, error) {
 				return o, nil, fmt.Errorf("bad --pids %q (use a positive number)", value)
 			}
 			o.pids = n
-		case "image":
-			o.image = value
-		case "from":
-			o.from = value
-		case "tag":
-			o.tag = value
+		case "image", "from", "tag":
+			// Not an empty one: run --image="$UNSET" would otherwise run on the
+			// plain ./rootfs, and write to it.
+			if value == "" {
+				return o, nil, fmt.Errorf("--%s needs a name", name)
+			}
+			switch name {
+			case "image":
+				o.image = value
+			case "from":
+				o.from = value
+			case "tag":
+				o.tag = value
+			}
 		case "net":
 			if value != netNone && value != netLink && value != netNAT {
 				return o, nil, fmt.Errorf("bad --net %q (use none, link or nat)", value)
@@ -309,7 +317,7 @@ func run(o options, program string, args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "limpet: exit status %d\n", status)
 	if status == 0 && o.afterRun != nil {
-		if err := o.afterRun(overlay.Upper); err != nil {
+		if err := o.afterRun(overlay.Upper, plan); err != nil {
 			return fail(err)
 		}
 	}
@@ -317,9 +325,9 @@ func run(o options, program string, args []string) int {
 }
 
 // child runs inside the new namespaces. It waits for the manager's settings,
-// joins the cgroups, sets the hostname, swaps the root filesystem, mounts a
-// fresh /proc and /dev, sets up its network, then replaces itself with the
-// program.
+// joins the cgroups, sets the hostname, swaps the root filesystem, lets go of
+// the host's, mounts a fresh /proc and /dev, sets up its network, then replaces
+// itself with the program.
 func child(program string, args []string) {
 	die := func(what string, err error) {
 		fmt.Fprintf(os.Stderr, "limpet: %s: %v\n", what, err)
@@ -330,9 +338,11 @@ func child(program string, args []string) {
 	// it decided. If it gave up, the pipe closes empty and so do we; the
 	// manager has already said why.
 	var cfg childConfig
-	if err := json.NewDecoder(os.NewFile(3, "config")).Decode(&cfg); err != nil {
+	config := os.NewFile(3, "config")
+	if err := json.NewDecoder(config).Decode(&cfg); err != nil {
 		os.Exit(127)
 	}
+	config.Close() // or the program would start with it open
 	rootfs, cgroup := cfg.Rootfs, cfg.Cgroup
 
 	// Join the cgroups first, while the host's /sys is still visible, and
@@ -368,9 +378,11 @@ func child(program string, args []string) {
 	}
 
 	// pivot_root(new, old) makes `new` the root and parks the previous root
-	// at `old`, which has to be inside `new`.
-	oldRoot := filepath.Join(rootfs, ".old_root")
-	if err := os.MkdirAll(oldRoot, 0o700); err != nil {
+	// at `old`, which has to be inside `new`. Its name is a fresh one each
+	// time, because containers starting at the same moment on the plain
+	// ./rootfs share that folder and would delete each other's.
+	oldRoot, err := os.MkdirTemp(rootfs, ".old_root_")
+	if err != nil {
 		die("cannot create .old_root", err)
 	}
 	if err := syscall.PivotRoot(rootfs, oldRoot); err != nil {
@@ -379,6 +391,19 @@ func child(program string, args []string) {
 	// The working directory still points into the old root. Move it.
 	if err := os.Chdir("/"); err != nil {
 		die("cannot chdir to new root", err)
+	}
+
+	// Cut the host's filesystem loose and delete the doorway. MNT_DETACH
+	// unmounts it as soon as nothing is using it. After this, the host's
+	// files are unreachable from inside. It has to come before anything below,
+	// which trusts what is in the container's own files: it runs the
+	// container's /bin/ip, and writes to paths that may be links.
+	oldRoot = "/" + filepath.Base(oldRoot)
+	if err := syscall.Unmount(oldRoot, syscall.MNT_DETACH); err != nil {
+		die("cannot unmount old root", err)
+	}
+	if err := os.Remove(oldRoot); err != nil {
+		die("cannot remove "+oldRoot, err)
 	}
 
 	// /proc is a view the kernel builds for whichever PID namespace mounted
@@ -401,24 +426,25 @@ func child(program string, args []string) {
 		die("cannot configure network", err)
 	}
 
-	// Cut the host's filesystem loose and delete the doorway. MNT_DETACH
-	// unmounts it as soon as nothing is using it. After this, the host's
-	// files are unreachable from inside.
-	if err := syscall.Unmount("/.old_root", syscall.MNT_DETACH); err != nil {
-		die("cannot unmount old root", err)
-	}
-	if err := os.Remove("/.old_root"); err != nil {
-		die("cannot remove .old_root", err)
-	}
-
 	// Look the program up inside the new root, not on the host.
 	os.Setenv("PATH", containerPath)
 	path, err := exec.LookPath(program)
 	if err == nil {
-		err = syscall.Exec(path, append([]string{program}, args...), os.Environ())
+		err = syscall.Exec(path, append([]string{program}, args...), containerEnv())
 	}
 	fmt.Fprintf(os.Stderr, "limpet: cannot start %q: %v\n", program, err)
 	os.Exit(127)
+}
+
+// containerEnv is the program's environment: its own PATH and home, and the
+// kind of terminal it is on. The rest of the host's stays out, since API keys
+// and tokens are often kept there.
+func containerEnv() []string {
+	env := []string{"PATH=" + containerPath, "HOME=/root"}
+	if term := os.Getenv("TERM"); term != "" {
+		env = append(env, "TERM="+term)
+	}
+	return env
 }
 
 // mountDev mounts a tmpfs on /dev and creates null, zero, random and urandom.

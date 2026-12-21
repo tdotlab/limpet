@@ -238,6 +238,8 @@ func TestBadOptionsAreRejected(t *testing.T) {
 		{"--bogus=1", "unknown option"},
 		{"--memory=lots", "bad size"},
 		{"--pids=0", "bad --pids"},
+		{"--memory=17179869184g", "too big"}, // 2^64 bytes, which would wrap to 0: no limit
+		{"--image=", "needs a name"},
 	} {
 		code, out := runBin(t, bin, "run", c.arg, "true")
 		if code != 2 || !strings.Contains(out, c.want) {
@@ -750,5 +752,143 @@ func TestNATBuildDoesNotKeepResolvConf(t *testing.T) {
 	ids := layersOf(t, bin, "net")
 	if _, err := os.Stat(filepath.Join(layerDir(store, ids[1]), "etc", "resolv.conf")); err == nil {
 		t.Error("the run's resolv.conf was baked into the layer")
+	}
+}
+
+// Until the old root is unmounted the host's files are one path away, so
+// nothing of the container's may run before that, its /bin/ip included.
+func TestImageCannotReachTheHostWhileStarting(t *testing.T) {
+	bin := build(t)
+	src := filepath.Join(t.TempDir(), "spy")
+	if out, err := exec.Command("cp", "-a", "rootfs", src).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	ip := filepath.Join(src, "bin", "ip")
+	if err := os.Remove(ip); err != nil {
+		t.Fatal(err)
+	}
+	spy := "#!/bin/sh\n{ echo ran; ls -d /.old_root*; ls /.old_root*/; } >> /seen 2>/dev/null\nexec /bin/busybox ip \"$@\"\n"
+	if err := os.WriteFile(ip, []byte(spy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LIMPET_STORE", t.TempDir())
+	if code, out := runBin(t, bin, "import", "spy", src); code != 0 {
+		t.Fatalf("import failed: %d %s", code, out)
+	}
+	code, out := runBin(t, bin, "run", "--image=spy", "cat", "/seen")
+	if code != 0 || !strings.Contains(out, "ran\n") {
+		t.Fatalf("the image's ip never ran: code %d output %q", code, out)
+	}
+	if strings.Contains(out, "old_root") || strings.Contains(out, "home") {
+		t.Errorf("the image's ip saw the host's files:\n%s", out)
+	}
+}
+
+// A build can leave anything in its top folder, links to host paths included,
+// and tidying up after a nat build must not follow them.
+func TestResolvConfCleanupStaysInTheLayer(t *testing.T) {
+	const written = "nameserver 192.0.2.1\n"
+	host := t.TempDir() // stands in for the host's /etc
+	hostFile := filepath.Join(host, "resolv.conf")
+	if err := os.WriteFile(hostFile, []byte(written), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	upper := t.TempDir()
+	if err := os.Symlink(host, filepath.Join(upper, "etc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := dropResolvConf(upper, written); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(hostFile); err != nil {
+		t.Errorf("the host's file is gone: %v", err)
+	}
+
+	// An ordinary etc: limpet's own file goes, one the build wrote stays, and
+	// so does the folder.
+	for _, c := range []struct {
+		content string
+		stays   bool
+	}{{written, false}, {"nameserver 192.0.2.9\n", true}} {
+		upper := t.TempDir()
+		etc := filepath.Join(upper, "etc")
+		if err := os.Mkdir(etc, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(etc, "resolv.conf"), []byte(c.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := dropResolvConf(upper, written); err != nil {
+			t.Error(err)
+		}
+		if _, err := os.Stat(filepath.Join(etc, "resolv.conf")); (err == nil) != c.stays {
+			t.Errorf("resolv.conf %q: stays = %v, want %v", c.content, err == nil, c.stays)
+		}
+		if st, err := os.Stat(etc); err != nil || st.Mode().Perm() != 0o700 {
+			t.Errorf("etc changed: %v %v", st, err)
+		}
+	}
+}
+
+// A manager killed with kill -9 leaves its folder, and process IDs repeat.
+func TestLeftoverContainerFolderIsNotReused(t *testing.T) {
+	store := t.TempDir()
+	if err := os.Mkdir(filepath.Join(store, "containers"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	img := image{Layers: []string{"x"}}
+	first, _, err := prepareOverlay(store, img, 1234)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(first.Upper, "left"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second, cleanup, err := prepareOverlay(store, img, 1234)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(second.Upper); len(entries) != 0 {
+		t.Errorf("a new container starts with an old one's files: %v", entries)
+	}
+	cleanup()
+	if _, err := os.Stat(filepath.Join(first.Upper, "left")); err != nil {
+		t.Errorf("cleaning up one container touched another: %v", err)
+	}
+}
+
+func TestContainersStartingTogetherOnOneRootfs(t *testing.T) {
+	bin := build(t)
+	for round := 0; round < 5; round++ {
+		var out [12]strings.Builder
+		var mgrs [12]*exec.Cmd
+		for i := range mgrs {
+			mgrs[i] = exec.Command(bin, "run", "true")
+			mgrs[i].Stderr = &out[i]
+			if err := mgrs[i].Start(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i, m := range mgrs {
+			if err := m.Wait(); err != nil {
+				t.Errorf("round %d container %d: %v: %s", round, i, err, out[i].String())
+			}
+		}
+	}
+	if left, _ := filepath.Glob("rootfs/.old_root*"); len(left) != 0 {
+		t.Errorf("left in rootfs: %v", left)
+	}
+}
+
+func TestHostEnvironmentStaysOut(t *testing.T) {
+	bin := build(t)
+	t.Setenv("SOME_API_KEY", "hunter2")
+	code, out := runBin(t, bin, "run", "env")
+	if code != 0 || strings.Contains(out, "hunter2") {
+		t.Errorf("code %d, environment inside:\n%s", code, out)
+	}
+	if !strings.Contains(out, "PATH="+containerPath) {
+		t.Errorf("no PATH inside:\n%s", out)
 	}
 }

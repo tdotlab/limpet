@@ -13,7 +13,7 @@ Go 1.24 or newer, standard library only. Steps 6 and 7 (`--net=link` and `--net=
 ## Usage
 
 ```bash
-cd projects/limpet
+cd limpet
 ./make-rootfs.sh                      # once, builds ./rootfs
 go build -o limpet .
 ./limpet run [--memory=64m] [--pids=20] [--net=none|link|nat] <program> [args...]  # needs root
@@ -25,12 +25,12 @@ go build -o limpet .
 ./limpet images                                       # names, layer ids, sizes
 ```
 
-`go run` works too, but it prints its own extra "exit status" line and always exits 1 when the program fails. The program name is looked up inside the container, so use `sh` or `ls`, not host paths. `LIMPET_ROOTFS=/some/dir` points at a different root filesystem. Without `--image`, the container runs on that plain folder and writes to it directly. `LIMPET_STORE=/some/dir` moves the image store (default `./store`, git-ignored).
+`go run` works too, but it prints its own extra "exit status" line and always exits 1 when the program fails. The program name is looked up inside the container, so use `sh` or `ls`, not host paths. `LIMPET_ROOTFS=/some/dir` points at a different root filesystem. Without `--image`, the container runs on that plain folder and writes to it directly. `LIMPET_STORE=/some/dir` moves the image store (default `./store`, git-ignored). The program's environment is `PATH`, `HOME` and `TERM` only: the host's variables, where API keys tend to live, stay out. To set one, run `env NAME=value <program>`.
 
 Run the tests:
 
 ```bash
-cd projects/limpet
+cd limpet
 go test ./... -v
 ```
 
@@ -95,9 +95,11 @@ The child then does five things in order, inside its private mount namespace:
 
 1. Mark all mounts private, as in step 3. `pivot_root` refuses to work while the mount is shared.
 2. Bind-mount the rootfs folder onto itself. `pivot_root` needs the new root to be a mount point, and this is the cheap way to make an ordinary folder into one.
-3. `pivot_root(rootfs, rootfs/.old_root)` makes the folder the new `/` and parks the old root inside it.
-4. Mount a fresh `/proc`, now that `/proc` means the new root's.
-5. Unmount `/.old_root` (lazily, with `MNT_DETACH`) and delete the folder. Until this step the host's whole filesystem is still reachable at `/.old_root`. Afterwards it isn't reachable at all.
+3. `pivot_root(rootfs, rootfs/.old_root_<random>)` makes the folder the new `/` and parks the old root inside it. The name is random because containers started together on the plain rootfs share the folder.
+4. Unmount the old root (lazily, with `MNT_DETACH`) and delete the folder. Until this step the host's whole filesystem is still reachable inside it. Afterwards it isn't reachable at all.
+5. Mount a fresh `/proc`, now that `/proc` means the new root's.
+
+Step 4 used to come last, after `/dev` and the network were set up. But setting up the network runs the container's own `/bin/ip`, so an image could put any program there and have it run with the host's files in reach.
 
 `chroot` is the older way to do step 3. It only changes where a path starting with `/` begins, and the old root stays mounted, so a program with enough privilege can climb back out. `pivot_root` plus the unmount removes the old root from the process's mount table entirely, which is why container runtimes use it.
 
@@ -154,18 +156,18 @@ Try it: `./limpet run --net=link sh -c 'ip addr; ip route'`, and from another te
 
 Until now the container's `/` was one folder, and anything it wrote landed in that folder for good. Docker's answer is the image: a stack of layers, each a folder of files, shared and never modified. A container gets all of them read-only plus one empty writable folder on top. The kernel feature that merges them is **overlayfs**: `mount -t overlay -o lowerdir=top:...:bottom,upperdir=U,workdir=W`. Reading looks down the stack. Writing to a file that lives in a lower layer first copies it up into `U`. Deleting leaves a **whiteout**, a character device numbered 0,0 in `U` with the deleted file's name, which tells overlayfs to hide whatever is underneath. The lower layers are never touched, so a hundred containers from one image share one copy on disk, and starting one is a mount, not a copy.
 
-An image here is `store/images/<name>.json`, a list of layer ids bottom first. Layers are plain folders in `store/layers/<id>/`. Each container gets `store/containers/<manager pid>/{upper,work,merged}`, deleted when it exits. The mount happens in the child, inside its own mount namespace, right after mounts are made private and before `pivot_root`, with `merged` as the new root. It never shows on the host and disappears with the child, so there is nothing to unmount.
+An image here is `store/images/<name>.json`, a list of layer ids bottom first. Layers are plain folders in `store/layers/<id>/`. Each container gets `store/containers/<manager pid>-<random>/{upper,work,merged}`, deleted when it exits. The mount happens in the child, inside its own mount namespace, right after mounts are made private and before `pivot_root`, with `merged` as the new root. It never shows on the host and disappears with the child, so there is nothing to unmount.
 
 `import` copies a folder in as a one-layer image. `build --from=A --tag=B <program>` is a Dockerfile `RUN` line: run the program in a container on image A, and if it exits 0, rename that container's `upper` folder into `store/layers/` as a new layer and write image B as A's layers plus it. A rename, not a copy, so the whiteouts survive and it costs nothing. If the program fails, nothing is saved. Builds stack: `--from` can be an image that a build made. Two images that share a base share the layer id, which `images` shows.
 
 Things learned while doing it:
 
 - The first test of deletion looked wrong. After `rm /bin/hostname` in a build, `sh -c hostname` still worked in the new image, because busybox's shell runs applets itself without looking in `/bin`. `ls /bin/hostname` shows the truth (gone in the new image, present in the base).
-- In nat mode the child writes `/etc/resolv.conf`, and that write lands in the top folder, so `build --net=nat` would bake the build machine's DNS settings into the layer. `commitLayer` removes the file if it still has exactly the content limpet wrote. Real Docker avoids this by bind-mounting the file from outside the image.
-- `/dev` and `/proc` are mounted over the merged root, so they never reach the top folder, but `pivot_root` makes (and removes) `.old_root` in it. Since no lower layer has that name, removing it leaves nothing behind, not even a whiteout.
+- In nat mode the child writes `/etc/resolv.conf`, and that write lands in the top folder, so `build --net=nat` would bake the build machine's DNS settings into the layer. `commitLayer` removes the file if it still has exactly the content limpet wrote. It does that on the host, in a folder a build may have filled with links, so it goes through `os.Root`, which won't follow a link out of the folder. (With a plain path, a build that made `/etc` a link to `/etc` got the host's own `resolv.conf` deleted.) Real Docker avoids this by bind-mounting the file from outside the image.
+- `/dev` and `/proc` are mounted over the merged root, so they never reach the top folder, but `pivot_root` makes (and removes) an `.old_root_<random>` in it. Since no lower layer has that name, removing it leaves nothing behind, not even a whiteout.
 - overlayfs takes its options as one comma-separated string and separates layers with colons, so the store path can't contain either. Many layers would also hit the mount-option size limit (one page), so this suits a handful, not hundreds.
 
-Not like Docker: layers are folders, not compressed tarballs with content hashes, so there is no way to push, pull or verify them. Ids are random. Nothing garbage-collects layers no image uses. Nothing records the command that made a layer, or environment variables and a default command (`ENV`, `CMD`). A manager killed with `kill -9` leaves its `containers/<pid>` folder behind. The store has to sit on a filesystem overlayfs accepts as an upper layer; only ext4 was tried here.
+Not like Docker: layers are folders, not compressed tarballs with content hashes, so there is no way to push, pull or verify them. Ids are random. Nothing garbage-collects layers no image uses. Nothing records the command that made a layer, or environment variables and a default command (`ENV`, `CMD`). A manager killed with `kill -9` leaves its `containers/<pid>-<random>` folder behind. The store has to sit on a filesystem overlayfs accepts as an upper layer; only ext4 was tried here.
 
 ## License
 
