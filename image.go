@@ -18,7 +18,7 @@ package main
 //
 //	layers/<id>/        one layer, an ordinary folder tree
 //	images/<name>.json  {"Layers": ["<id>", ...]} bottom first
-//	containers/<pid>/   a running container's top folder, scratch and mount point
+//	containers/<pid>-<random>/   a running container's top folder, scratch and mount point
 
 import (
 	"crypto/rand"
@@ -139,7 +139,7 @@ func importImage(name, src string) error {
 		return err
 	}
 	// cp -a keeps symlinks, permissions and ownership, which is the point.
-	if out, err := exec.Command("cp", "-a", src+"/.", dst).CombinedOutput(); err != nil {
+	if out, err := exec.Command("cp", "-a", "--", src+"/.", dst).CombinedOutput(); err != nil {
 		os.RemoveAll(dst)
 		return fmt.Errorf("copying %s: %v: %s", src, err, strings.TrimSpace(string(out)))
 	}
@@ -217,9 +217,14 @@ type overlayPlan struct {
 
 // prepareOverlay makes the per-container folders. The returned function
 // deletes them; the overlay mount itself lives in the child's mount
-// namespace and vanishes when the child does.
+// namespace and vanishes when the child does. The name has a random part
+// because process IDs come round again, and a manager killed with kill -9
+// leaves its folder: a later container must not start with those files.
 func prepareOverlay(store string, img image, managerPID int) (overlayPlan, func(), error) {
-	dir := filepath.Join(store, "containers", fmt.Sprint(managerPID))
+	dir, err := os.MkdirTemp(filepath.Join(store, "containers"), fmt.Sprintf("%d-", managerPID))
+	if err != nil {
+		return overlayPlan{}, nil, err
+	}
 	p := overlayPlan{
 		Upper:  filepath.Join(dir, "upper"),
 		Work:   filepath.Join(dir, "work"),
@@ -227,7 +232,7 @@ func prepareOverlay(store string, img image, managerPID int) (overlayPlan, func(
 	}
 	cleanup := func() { os.RemoveAll(dir) }
 	for _, d := range []string{p.Upper, p.Work, p.Merged} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.Mkdir(d, 0o755); err != nil {
 			cleanup()
 			return p, nil, err
 		}
@@ -246,18 +251,45 @@ func mountOverlay(p overlayPlan) error {
 	return syscall.Mount("overlay", p.Merged, "overlay", 0, opts)
 }
 
+// dropResolvConf deletes etc/resolv.conf from a finished build's top folder if
+// it still says exactly what limpet wrote. The folder's contents are whatever
+// the build made of them, and this runs on the host: if etc is now a link to
+// /etc, a plain path would lead to the host's own file. os.Root refuses to
+// follow links out of the folder. An etc that is empty afterwards stays, since
+// the build may have changed its owner or permissions.
+func dropResolvConf(upper, written string) error {
+	root, err := os.OpenRoot(upper)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	const name = "etc/resolv.conf"
+	st, err := root.Lstat(name)
+	if err != nil || !st.Mode().IsRegular() {
+		return nil // deleted, replaced, or not inside the folder: the build's own doing
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	b, err := io.ReadAll(f)
+	f.Close()
+	if err != nil || string(b) != written {
+		return err
+	}
+	return root.Remove(name)
+}
+
 // commitLayer turns a finished build container's top folder into a new layer
 // and tags the result. The folder is renamed, not copied, which keeps the
 // whiteout markers and costs nothing. Any failure leaves no half-made image.
-func commitLayer(store string, from image, tag, upper, netMode string) error {
+func commitLayer(store string, from image, tag, upper string, plan netPlan) error {
 	// In nat mode the child wrote /etc/resolv.conf into the top folder. That
 	// is plumbing for this one run, not part of what was built, so drop it
 	// unless the build changed it.
-	if netMode == netNAT {
-		p := filepath.Join(upper, "etc", "resolv.conf")
-		if b, err := os.ReadFile(p); err == nil && string(b) == resolvConf(hostNameservers()) {
-			os.Remove(p)
-			os.Remove(filepath.Dir(p)) // only succeeds if now empty
+	if plan.Mode == netNAT {
+		if err := dropResolvConf(upper, resolvConf(plan.DNS)); err != nil {
+			return err
 		}
 	}
 	id := newLayerID()

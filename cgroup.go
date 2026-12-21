@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -111,6 +112,10 @@ func parseSize(s string) (int64, error) {
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("bad size %q (use something like 64m)", s)
+	}
+	// Past this the product wraps around, possibly to 0, which means no limit.
+	if n > math.MaxInt64/mult {
+		return 0, fmt.Errorf("bad size: %d times %d bytes is too big", n, mult)
 	}
 	return n * mult, nil
 }

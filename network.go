@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // Network modes. The container always gets its own network namespace, so it
@@ -38,9 +39,13 @@ func (h *hostNet) teardown() {
 	h.undo = nil
 }
 
-// runCmd runs a host command and returns its output in the error if it fails.
+// runCmd runs a command and returns its output in the error if it fails. It
+// gets a process group of its own: a second Ctrl-C goes to everything in the
+// terminal's foreground group, and would kill the cleanup commands halfway.
 func runCmd(name string, args ...string) error {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %s: %v: %s", name, strings.Join(args, " "), err, bytes.TrimSpace(out))
 	}
@@ -88,7 +93,7 @@ func setupHostNet(mode string, managerPID, childPID int) (*hostNet, netPlan, err
 	}
 	// Deleting one end deletes the pair. This runs on exit even though the
 	// kernel also removes the pair once the container's namespace is gone.
-	h.undo = append(h.undo, func() { exec.Command("ip", "link", "del", veth).Run() })
+	h.undo = append(h.undo, func() { runCmd("ip", "link", "del", veth) })
 
 	if err := runCmd("ip", "addr", "add", hostIP+"/24", "dev", veth); err != nil {
 		h.teardown()
@@ -127,7 +132,11 @@ func setupHostNet(mode string, managerPID, childPID int) (*hostNet, netPlan, err
 		h.teardown()
 		return h, plan, err
 	}
-	h.undo = append(h.undo, func() { exec.Command("iptables", rule("-D")...).Run() })
+	h.undo = append(h.undo, func() {
+		if err := runCmd("iptables", rule("-D")...); err != nil {
+			fmt.Fprintf(os.Stderr, "limpet: a firewall rule was left behind: %v\n", err)
+		}
+	})
 
 	plan.DNS = hostNameservers()
 	return h, plan, nil
